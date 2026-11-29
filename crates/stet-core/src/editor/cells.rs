@@ -109,6 +109,8 @@ pub struct CellRun {
     pub lang: String,
     /// The `kernel=` attribute, if the cell names one.
     pub kernel: Option<String>,
+    /// The `.class` flags on its fence, without the dots: `steps`.
+    pub classes: Vec<String>,
     pub code: String,
 }
 
@@ -385,6 +387,7 @@ impl Editor {
                 uid,
                 lang: cell.info.lang.clone(),
                 kernel: cell.info.attr("kernel").map(str::to_string),
+                classes: cell.info.classes.clone(),
                 code: cell.code.clone(),
             });
         }

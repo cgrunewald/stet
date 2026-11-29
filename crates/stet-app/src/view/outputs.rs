@@ -23,6 +23,8 @@ const MAX_LINES: usize = 40;
 const MAX_TRACE: usize = 16;
 /// Most table rows shown.
 const MAX_ROWS: usize = 20;
+/// Most proof steps shown, across a cell's proofs.
+const MAX_STEPS: usize = 60;
 
 /// What an output needs to draw itself.
 pub(super) struct Cx<'a> {
@@ -48,6 +50,7 @@ const RENDERERS: &[(&str, Render)] = &[
     ("image/gif", View::picture_rows),
     ("image/svg+xml", View::picture_rows),
     (TABLE, View::table_render),
+    (stet_kernel::PROOF, View::proof_render),
     ("text/markdown", View::text_render),
     ("text/plain", View::text_render),
 ];
@@ -319,6 +322,89 @@ impl View {
         if lines.len() > MAX_LINES {
             let more = format!("… {} more lines", lines.len() - MAX_LINES);
             rows.push(self.text_row(cx.ed, &more, c.muted, cx.small, Face::Ui, false));
+        }
+        true
+    }
+
+    /// A Lean proof step by step: each tactic, the goals it was given, and
+    /// what it changed: hypotheses and goals it took away (−) and brought (+),
+    /// or a tick where it closed its goal. Steps inside another (the arms
+    /// of an `induction … with`) are indented under it.
+    fn proof_render(&mut self, cx: &Cx, _: &str, value: &Value, rows: &mut Vec<Row>) -> bool {
+        let Some(proofs) = value.get("proofs").and_then(Value::as_array) else {
+            return false;
+        };
+        let c = cx.ed.theme.colors;
+        let goals = |step: &Value, key: &str| -> Option<Vec<String>> {
+            step.get(key)?
+                .as_array()
+                .map(|goals| goals.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        };
+        let mut shown = 0;
+        let total: usize = proofs
+            .iter()
+            .map(|proof| proof.get("steps").and_then(Value::as_array).map_or(0, Vec::len))
+            .sum();
+        for (at, proof) in proofs.iter().enumerate() {
+            if at > 0 {
+                rows.push(Row::Gap(cx.small));
+            }
+            let complete = proof.get("complete").and_then(Value::as_bool) == Some(true);
+            let mark = if complete { "✓" } else { "…" };
+            let heading = format!("{mark} {}", stet_kernel::proof_heading(proof));
+            let rgb = if complete { c.insert } else { c.muted };
+            rows.push(self.text_row(cx.ed, &heading, rgb, cx.small, Face::Ui, true));
+            let steps = proof
+                .get("steps")
+                .and_then(Value::as_array)
+                .map_or(&[][..], Vec::as_slice);
+            for (n, step) in steps.iter().enumerate() {
+                if shown == MAX_STEPS {
+                    let more = format!("… {} more steps", total - shown);
+                    rows.push(self.text_row(cx.ed, &more, c.muted, cx.small, Face::Ui, false));
+                    return true;
+                }
+                shown += 1;
+                let depth = step.get("depth").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let pad = "   ".repeat(depth);
+                let tactic = step.get("tactic").and_then(Value::as_str).unwrap_or_default();
+                rows.push(Row::Gap((cx.small * 0.35).round()));
+                let line = format!("{pad}{:>2}  {}", n + 1, stet_kernel::tactic_line(tactic));
+                rows.push(self.text_row(cx.ed, &line, c.link, cx.size, Face::Mono, true));
+                let before = goals(step, "before").unwrap_or_default();
+                for (g, goal) in before.iter().enumerate() {
+                    if g > 0 {
+                        rows.push(Row::Gap((cx.small * 0.25).round()));
+                    }
+                    for line in goal.lines() {
+                        let rgb = if line.starts_with('⊢') { c.text } else { c.muted };
+                        rows.push(self.text_row(cx.ed, &format!("{pad}    {line}"), rgb, cx.size, Face::Mono, false));
+                    }
+                }
+                let said: Vec<(String, Rgb)> = match step.get("result").and_then(Value::as_str) {
+                    Some("closed") => vec![("✓ goal closed".into(), c.insert)],
+                    Some("sorry") => vec![("⚠ goal left open (sorry)".into(), c.error)],
+                    Some("error") => {
+                        let error = step.get("error").and_then(Value::as_str).unwrap_or_default();
+                        vec![(format!("✗ {}", error.lines().next().unwrap_or_default()), c.error)]
+                    }
+                    Some("changed") => {
+                        let after = goals(step, "after").unwrap_or_default();
+                        stet_kernel::proof_changes(&before, &after)
+                            .into_iter()
+                            .map(|(sign, line)| match sign {
+                                '-' => (format!("− {line}"), c.delete),
+                                _ => (format!("+ {line}"), c.insert),
+                            })
+                            .collect()
+                    }
+                    // A step with steps inside it: they show what it did.
+                    _ => Vec::new(),
+                };
+                for (text, rgb) in said {
+                    rows.push(self.text_row(cx.ed, &format!("{pad}  {text}"), rgb, cx.size, Face::Mono, false));
+                }
+            }
         }
         true
     }

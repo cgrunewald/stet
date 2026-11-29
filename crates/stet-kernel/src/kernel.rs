@@ -90,11 +90,19 @@ pub enum Event {
     Died(String),
 }
 
+/// The cell a run comes from: a key that stays the same while it is edited
+/// (stet's slot id), and the `.class` flags on its fence.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Cell {
+    pub key: u64,
+    pub classes: Vec<String>,
+}
+
 pub(crate) enum Command {
     /// A run, whether it is quiet (kept out of the history and the
     /// execution count, with no result published), and the cell it is from,
     /// if the caller said.
-    Execute(RunId, String, bool, Option<u64>),
+    Execute(RunId, String, bool, Option<Cell>),
     Interrupt,
     Restart,
     Shutdown,
@@ -151,11 +159,17 @@ impl Kernel {
     }
 
     /// Queue a cell's code to run, naming the cell by a key that stays the
-    /// same while it is edited (stet's slot id). Most kernels ignore the key.
-    /// Lean uses it to run a cell again on the state from before its last
-    /// run, so that defining something a second time is not an error.
-    pub fn execute_cell(&self, code: &str, cell: u64) -> RunId {
+    /// same while it is edited (stet's slot id), with the `.class` flags on
+    /// its fence. Most kernels ignore both. Lean uses the key to run a cell
+    /// again on the state from before its last run, so that defining
+    /// something a second time is not an error, and shows a proof step by
+    /// step for a cell marked `.steps`.
+    pub fn execute_cell(&self, code: &str, cell: u64, classes: &[String]) -> RunId {
         let run = self.next_run.fetch_add(1, Ordering::Relaxed);
+        let cell = Cell {
+            key: cell,
+            classes: classes.to_vec(),
+        };
         let _ = self
             .commands
             .send(Command::Execute(run, code.to_string(), false, Some(cell)));
