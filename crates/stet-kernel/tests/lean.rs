@@ -197,3 +197,20 @@ fn a_steps_cell_shows_its_proof_step_by_step() {
     );
     kernel.shutdown();
 }
+
+#[test]
+fn a_cell_with_imports_runs_after_them_and_says_where_it_failed() {
+    let Some(kernel) = lean(true) else { return };
+    let code = "-- a note\nimport Init\n\n#eval \"a\" ++ \"b\"\n#eval (1 : String)";
+    // Twice: the second run reuses the imports the first one made.
+    for cell in [1, 1] {
+        let ran = events(&kernel, kernel.execute_cell(code, cell, &[]));
+        assert_eq!(stdout(&ran), "\"ab\"\n");
+        let said = errors(&ran);
+        assert!(said.len() == 1 && said[0].starts_with("error at 5:"), "{said:?}");
+    }
+    // The REPL takes an import it cannot find without a word, so the cell
+    // fails on what it then lacks, as it did before imports were reused.
+    let missing = events(&kernel, kernel.execute_cell("import No.Such.Module\n#eval 1", 2, &[]));
+    assert_eq!(status(&missing), Status::Error);
+}
