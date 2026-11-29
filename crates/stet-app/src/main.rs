@@ -280,6 +280,7 @@ fn main() {
     #[cfg(target_os = "ios")]
     {
         ios::register_scene_delegate();
+        ios::restore_folder();
         at_home(&mut args);
     }
     if args.bench {

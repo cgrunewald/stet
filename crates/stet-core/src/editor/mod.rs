@@ -162,6 +162,8 @@ pub enum Effect {
         button: &'static str,
     },
     OpenDialog,
+    /// Choose the folder the file browser shows, and new documents go in.
+    ChooseFolder,
     SaveAsDialog,
     ThemeChanged,
     /// Font size step; 0 resets.
@@ -1503,6 +1505,92 @@ impl Editor {
             }
         }
         self.anchor = None;
+    }
+
+    /// Makes the cursor line a heading, a list item, a task or a quote, or
+    /// stops it being one: what a formatting button above a phone's keyboard
+    /// does to the line it is on. Headings go a level deeper each time, and
+    /// back to plain text after the third.
+    pub(crate) fn format_line(&mut self, kind: &str) {
+        let line = self.buf.line_of(self.cursor);
+        let text = self.buf.line_text(line);
+        let chars: Vec<char> = text.chars().collect();
+        let indent = chars.iter().take_while(|c| **c == ' ' || **c == '\t').count();
+        // What is there now, after the indent: its length in chars.
+        let hashes = chars[indent..].iter().take_while(|c| **c == '#').count();
+        let heading = (1..=6).contains(&hashes) && chars.get(indent + hashes) == Some(&' ');
+        let prefix = list_prefix(&text);
+        let quoted = chars.get(indent) == Some(&'>');
+        let (old_len, new): (usize, String) = match kind {
+            "heading" => {
+                let level = if heading { hashes } else { 0 };
+                let new = if level >= 3 {
+                    String::new()
+                } else {
+                    format!("{} ", "#".repeat(level + 1))
+                };
+                (if heading { hashes + 1 } else { 0 }, new)
+            }
+            "quote" if quoted => {
+                let mut at = indent + 1;
+                if chars.get(at) == Some(&' ') {
+                    at += 1;
+                }
+                (at - indent, String::new())
+            }
+            "quote" => (0, "> ".to_string()),
+            "bullet" | "numbered" | "checklist" => {
+                // The list marker alone, after any quote markers.
+                let mut marker_at = indent;
+                while chars.get(marker_at) == Some(&'>') {
+                    marker_at += 1;
+                    if chars.get(marker_at) == Some(&' ') {
+                        marker_at += 1;
+                    }
+                }
+                let len = match &prefix {
+                    Some(prefix) if prefix.is_list => prefix.len - marker_at,
+                    _ => 0,
+                };
+                let marker: String = chars[marker_at..marker_at + len].iter().collect();
+                let task = prefix.as_ref().is_some_and(|prefix| prefix.task.is_some());
+                let numbered = marker.starts_with(|c: char| c.is_ascii_digit());
+                let same = len > 0
+                    && match kind {
+                        "checklist" => task,
+                        "numbered" => numbered && !task,
+                        _ => !numbered && !task,
+                    };
+                let new = match kind {
+                    _ if same => String::new(),
+                    "checklist" => "- [ ] ".to_string(),
+                    "numbered" => "1. ".to_string(),
+                    _ => "- ".to_string(),
+                };
+                return self.replace_line_prefix(line, marker_at, len, &new);
+            }
+            _ => return self.error(format!("no line format `{kind}`")),
+        };
+        self.replace_line_prefix(line, indent, old_len, &new);
+    }
+
+    /// Replaces `len` chars at column `at` of `line` with `new`, keeping the
+    /// cursor on the text it was on.
+    fn replace_line_prefix(&mut self, line: usize, at: usize, len: usize, new: &str) {
+        let start = self.buf.line_start(line) + at;
+        let cursor = self.cursor;
+        self.anchor = None;
+        let pos = self.edit(start..start + len, new);
+        self.cursor = if self.suggesting {
+            pos.end
+        } else if cursor >= start + len {
+            cursor + new.chars().count() - len
+        } else {
+            start + new.chars().count()
+        };
+        if !self.vim_enabled() {
+            self.close_group();
+        }
     }
 
     /// Toggles the task checkbox on the cursor line.

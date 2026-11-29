@@ -219,8 +219,15 @@ iPhone, either face of an iPhone Duo as it folds and unfolds, an iPad whole or
 sharing its screen. Nothing is fixed to a device; the view is fitted to the
 window each time the window changes.
 
-- **Tap** places the cursor and raises the keyboard; **done** in the status
-  line puts it away, and **menu** beside it opens the command menu.
+- Documents open for reading. **edit** in the status line raises the
+  keyboard; **done** there, or the keyboard button at the end of the bar above
+  the keyboard, puts it away. **menu** beside them opens the command menu.
+- **Tap** places the cursor, without bringing up the keyboard unless you are
+  already typing.
+- The bar above the keyboard formats: heading (a level deeper each tap, then
+  plain again), bold, italic, bulleted and numbered lists, task, quote, code,
+  link, undo and redo. Each is also a command (`:heading`, `:bullet`,
+  `:numbered`, `:checklist`, `:quote`, `:code`).
 - **Drag** scrolls, and a flick keeps going; **pinch** changes the text size.
 - **Tap twice** selects a word and three times a paragraph; keep the second
   tap down and drag to select further.
@@ -228,7 +235,15 @@ window each time the window changes.
 - On a screen narrower than 600 points the file browser is a drawer over the
   page, and the margin takes the page's place rather than half of it. Wider
   (an iPad, an open iPhone Duo), they stand beside the document as on a desktop.
-- Documents live in the app's own folder, which Files shows as **Stet**.
+- Documents live in Stet's own folder in iCloud Drive, which Files shows as
+  **Stet** there, so they are on every device signed in to the same account.
+  Files only in iCloud so far are downloaded when Stet opens, and appear in the
+  file browser as they arrive. Documents kept on the device before are moved
+  in the first time. Without iCloud (signed out, or a build whose profile has
+  no iCloud container), they stay in **Stet** under *On My iPhone*.
+- **Open a folder…** in the menu (`:folder`) works in any other folder Files
+  can reach instead: the file browser shows it, new documents go in it, and it
+  is still the one after a relaunch.
   Documents with a name are saved when you leave the app; closing an untitled
   one saves it there as `Untitled.md`. Markdown files open in Stet from Files
   and from other apps, in place.

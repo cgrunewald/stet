@@ -113,6 +113,10 @@ mod dialogs {
             .pick_file()
     }
 
+    pub fn pick_folder() -> Option<PathBuf> {
+        rfd::FileDialog::new().pick_folder()
+    }
+
     pub fn pick_save(name: &str) -> Option<PathBuf> {
         rfd::FileDialog::new()
             .set_file_name(if name == "Untitled" { "Untitled.md" } else { name })
@@ -185,6 +189,8 @@ mod dialogs {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
+pub use dialogs::pick_folder;
 pub use dialogs::{confirm_overwrite, confirm_unsaved, pick_file, pick_save};
 
 /// Downloaded images are kept here between runs.

@@ -93,6 +93,8 @@ pub enum Target {
     SidebarScrim,
     /// Puts the on-screen keyboard away.
     KeyboardDone,
+    /// Brings the on-screen keyboard up, to type.
+    Edit,
 }
 
 /// The sheet as last seen, so it can still be drawn leaving once the
@@ -210,6 +212,9 @@ pub struct View {
     pub touch: bool,
     /// The on-screen keyboard is up; the status line offers to put it away.
     pub keyboard: bool,
+    /// Typing on screen is asked for: the status line offers `edit` while
+    /// the keyboard is away, and the text is only read until it is tapped.
+    pub soft_keyboard: bool,
     /// How far past the view's left, top, right and bottom edges the screen
     /// goes on, in pixels: surfaces that reach an edge run on to the
     /// screen's own, under its rounded corners and the keyboard.
@@ -311,6 +316,7 @@ impl View {
             titlebar: 0.0,
             touch: false,
             keyboard: false,
+            soft_keyboard: false,
             bleed: [0.0; 4],
             goal_x: None,
             frame: 0,
@@ -1750,8 +1756,13 @@ impl View {
         } else {
             format!("{} menu", ed.chord(false, "/"))
         };
-        // Beside it, while the on-screen keyboard is up, the way to put it away.
-        let done = if self.touch && self.keyboard { "done" } else { "" };
+        // Beside it, while the on-screen keyboard is up, the way to put it
+        // away; while it is away, the way to start typing.
+        let (done, done_target) = match () {
+            _ if self.touch && self.keyboard => ("done", Target::KeyboardDone),
+            _ if self.touch && self.soft_keyboard => ("edit", Target::Edit),
+            _ => ("", Target::KeyboardDone),
+        };
         let buttons = if done.is_empty() {
             hint.clone()
         } else {
@@ -1822,7 +1833,7 @@ impl View {
                 let done_left = menu_left - reach - done_width - reach;
                 self.targets.push((
                     [done_left, m.bottom, menu_left - done_left, self.height - m.bottom],
-                    Target::KeyboardDone,
+                    done_target,
                 ));
             }
             break;

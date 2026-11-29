@@ -11,6 +11,10 @@
 #   STET_IOS_IDENTITY   a signing identity, as `security find-identity` names it
 #   STET_IOS_PROFILE    the provisioning profile to embed
 #   STET_IOS_BUNDLE_ID  the app's identifier, if the profile is for another
+#
+# A profile with an iCloud container (iCloud.<bundle id>, with iCloud
+# Documents) gives stet a folder of its own in iCloud Drive, which it opens
+# on. Without one, documents stay on the device.
 set -eu
 
 binary="$1"
@@ -131,6 +135,19 @@ cat > "$app/Info.plist" <<PLIST
     <true/>
     <key>LSSupportsOpeningDocumentsInPlace</key>
     <true/>
+    <!-- stet's own folder in iCloud Drive, shown there as "Stet". -->
+    <key>NSUbiquitousContainers</key>
+    <dict>
+        <key>iCloud.${bundle_id}</key>
+        <dict>
+            <key>NSUbiquitousContainerIsDocumentScopePublic</key>
+            <true/>
+            <key>NSUbiquitousContainerName</key>
+            <string>Stet</string>
+            <key>NSUbiquitousContainerSupportedFolderLevels</key>
+            <string>Any</string>
+        </dict>
+    </dict>
     <key>CFBundleIcons</key>
     <dict>
         <key>CFBundlePrimaryIcon</key>
@@ -214,6 +231,20 @@ elif [ -n "${STET_IOS_IDENTITY:-}" ] && [ -n "${STET_IOS_PROFILE:-}" ]; then
     work="$(mktemp -d)"
     security cms -D -i "$STET_IOS_PROFILE" > "$work/profile.plist"
     /usr/libexec/PlistBuddy -x -c 'Print :Entitlements' "$work/profile.plist" > "$work/entitlements.plist"
+    # A profile lists what iCloud may be used for as wildcards and choices;
+    # the signature names one: iCloud Documents, in the profile's own
+    # environment.
+    entitlements="$work/entitlements.plist"
+    if /usr/libexec/PlistBuddy -c 'Print :com.apple.developer.icloud-container-identifiers' "$entitlements" >/dev/null 2>&1; then
+        /usr/libexec/PlistBuddy \
+            -c 'Delete :com.apple.developer.icloud-services' \
+            -c 'Add :com.apple.developer.icloud-services array' \
+            -c 'Add :com.apple.developer.icloud-services:0 string CloudDocuments' \
+            "$entitlements"
+        for key in icloud-container-environment icloud-container-development-container-identifiers ubiquity-kvstore-identifier; do
+            /usr/libexec/PlistBuddy -c "Delete :com.apple.developer.$key" "$entitlements" 2>/dev/null || true
+        done
+    fi
     codesign --force --sign "$STET_IOS_IDENTITY" --entitlements "$work/entitlements.plist" "$app"
     rm -rf "$work"
 else

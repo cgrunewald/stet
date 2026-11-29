@@ -134,6 +134,7 @@ impl Editor {
             }
             "saveas" => self.effects.push(Effect::SaveAsDialog),
             "open" => self.effects.push(Effect::OpenDialog),
+            "folder" => self.effects.push(Effect::ChooseFolder),
             "tabnew" | "tabe" | "tabedit" => {
                 if arg.is_empty() {
                     self.new_tab();
@@ -233,6 +234,8 @@ impl Editor {
             "italic" => self.wrap_selection("*", "*"),
             "link" => self.wrap_selection("[", "]()"),
             "task" => self.toggle_task(),
+            "code" => self.wrap_selection("`", "`"),
+            "heading" | "bullet" | "numbered" | "checklist" | "quote" => self.format_line(name),
             "fullscreen" => self.effects.push(Effect::ToggleFullscreen),
             "zoom" => self.effects.push(Effect::Zoom(match arg {
                 "in" => 1,

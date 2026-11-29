@@ -27,7 +27,37 @@ pub enum AppEvent {
     /// A key on an attached keyboard that types no text went down, or
     /// (`None`) every key came back up.
     Key(Option<KeyEvent>),
+    /// A button above the on-screen keyboard: the `:command` it stands for.
+    Command(String),
+    /// The button above the on-screen keyboard that puts it away.
+    DismissKeyboard,
+    /// A folder was chosen to work in, and can be read and written.
+    Folder(PathBuf),
+    /// Files in the folder worked in have come down from iCloud.
+    Arrived,
 }
+
+/// The buttons above the on-screen keyboard: a symbol, what it says to
+/// VoiceOver, and the command it runs.
+const TOOLBAR: [(&str, &str, &str); 11] = [
+    ("textformat.size", "Heading", "heading"),
+    ("bold", "Bold", "bold"),
+    ("italic", "Italic", "italic"),
+    ("list.bullet", "Bulleted list", "bullet"),
+    ("list.number", "Numbered list", "numbered"),
+    ("checklist", "Task", "checklist"),
+    ("text.quote", "Quote", "quote"),
+    ("chevron.left.forwardslash.chevron.right", "Code", "code"),
+    ("link", "Link", "link"),
+    ("arrow.uturn.backward", "Undo", "undo"),
+    ("arrow.uturn.forward", "Redo", "redo"),
+];
+
+/// The folder chosen to work in, if one was; otherwise the app's own.
+static FOLDER: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+#[link(name = "UniformTypeIdentifiers", kind = "framework")]
+unsafe extern "C" {}
 
 static SINK: OnceLock<Box<dyn Fn(AppEvent) + Send + Sync>> = OnceLock::new();
 /// Where the on-screen keyboard will rest, in screen coordinates.
@@ -39,11 +69,14 @@ static KEYBOARD: Mutex<Option<CGRect>> = Mutex::new(None);
 struct Scenes {
     scene: Option<usize>,
     waiting: Vec<usize>,
+    /// stet's window, which presents the folder picker.
+    window: Option<usize>,
 }
 
 static SCENES: Mutex<Scenes> = Mutex::new(Scenes {
     scene: None,
     waiting: Vec::new(),
+    window: None,
 });
 
 /// Puts `window` in `scene`, sized to it, and shows it.
@@ -76,6 +109,7 @@ pub fn adopt(view: *mut std::ffi::c_void) {
         return;
     }
     let mut scenes = SCENES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    scenes.window = Some(window as usize);
     match scenes.scene {
         // SAFETY: the scene is kept for the life of the app; both are live.
         Some(scene) => unsafe { place(window, scene as *mut AnyObject) },
@@ -169,6 +203,12 @@ fn send(event: AppEvent) {
 
 fn string(text: &str) -> Retained<NSString> {
     NSString::from_str(text)
+}
+
+fn file_url(path: &std::path::Path) -> Option<Retained<NSURL>> {
+    let path = string(path.to_str()?);
+    // SAFETY: a class method taking a live string, returning a new URL.
+    Some(unsafe { NSURL::fileURLWithPath(&path) })
 }
 
 extern "C" fn handed_over(
@@ -367,6 +407,12 @@ pub fn install(sink: impl Fn(AppEvent) + Send + Sync + 'static) {
             handed_over as extern "C" fn(_, _, _, _, _) -> _,
         );
         builder.add_method(sel!(stetKeyboardChanged:), keyboard_changed as extern "C" fn(_, _, _));
+        builder.add_method(sel!(stetFormat:), toolbar_pressed as extern "C" fn(_, _, _));
+        builder.add_method(sel!(stetDismiss:), dismiss_pressed as extern "C" fn(_, _, _));
+        builder.add_method(
+            sel!(documentPicker:didPickDocumentsAtURLs:),
+            folder_picked as extern "C" fn(_, _, _, _),
+        );
     }
     let delegate_class = builder.register();
     // SAFETY: a plain NSObject subclass, made and never released: the
@@ -374,6 +420,7 @@ pub fn install(sink: impl Fn(AppEvent) + Send + Sync + 'static) {
     // The shared application exists once the event loop is running.
     unsafe {
         let delegate: *mut AnyObject = msg_send![delegate_class, new];
+        let _ = DELEGATE.set(delegate as usize);
         let app: *mut AnyObject = msg_send![class!(UIApplication), sharedApplication];
         if !app.is_null() {
             let _: () = msg_send![app, setDelegate: delegate];
@@ -400,6 +447,16 @@ pub fn install(sink: impl Fn(AppEvent) + Send + Sync + 'static) {
         ("WinitUIView", view_presses_began, view_presses_ended),
         ("WinitUIWindow", window_presses_began, window_presses_ended),
     ];
+    if let Some(class) = AnyClass::get("WinitUIView") {
+        let class = class as *const AnyClass as *mut objc2::ffi::objc_class;
+        // SAFETY: `accessory` matches the encoding given (`@@:`); the class
+        // lives for the life of the process.
+        unsafe {
+            let method: unsafe extern "C" fn() =
+                std::mem::transmute(accessory as extern "C" fn(&AnyObject, Sel) -> *mut AnyObject);
+            objc2::ffi::class_addMethod(class, sel!(inputAccessoryView).as_ptr(), Some(method), c"@@:".as_ptr());
+        }
+    }
     for (name, began, ended) in methods {
         let Some(class) = AnyClass::get(name) else { continue };
         let class = class as *const AnyClass as *mut objc2::ffi::objc_class;
@@ -474,9 +531,422 @@ pub fn open_url(target: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The app's own folder, which Files shows as "Stet" under On My iPhone.
+/// Where documents are: the folder chosen to work in, if one was; else
+/// stet's own folder in iCloud Drive, which Files shows as "Stet" there; or,
+/// with no iCloud (signed out, or a build not signed for it), the app's own
+/// folder, shown as "Stet" under On My iPhone.
 pub fn documents_dir() -> Option<PathBuf> {
+    if let Some(folder) = FOLDER.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone() {
+        return Some(folder);
+    }
+    cloud_dir().or_else(app_dir)
+}
+
+/// stet's folder in iCloud Drive, looked up once: the first time can take a
+/// moment while the system sets it up.
+static CLOUD: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+fn cloud_dir() -> Option<PathBuf> {
+    CLOUD
+        .get_or_init(|| {
+            // Apple asks that this not be called on the main thread.
+            std::thread::spawn(|| {
+                // SAFETY: the shared file manager, usable from any thread; nil
+                // (no iCloud, or no entitlement for it) is checked.
+                let url: *mut NSURL = unsafe {
+                    let manager: *mut AnyObject = msg_send![class!(NSFileManager), defaultManager];
+                    msg_send![manager, URLForUbiquityContainerIdentifier: std::ptr::null::<AnyObject>()]
+                };
+                // SAFETY: a live URL, when not nil.
+                let path = unsafe { url.as_ref()?.path()?.to_string() };
+                // Only what is in `Documents` shows in iCloud Drive.
+                let dir = PathBuf::from(path).join("Documents");
+                std::fs::create_dir_all(&dir).ok()?;
+                Some(dir)
+            })
+            .join()
+            .ok()
+            .flatten()
+        })
+        .clone()
+}
+
+/// Moves the documents kept on the device before stet had a folder in
+/// iCloud Drive into it, once, so they are where the file browser looks.
+/// A name already taken in iCloud is left where it is.
+fn move_to_cloud(cloud: &std::path::Path) {
+    let Some(marker) = support_dir().map(|dir| dir.join("moved-to-icloud")) else {
+        return;
+    };
+    let Some(local) = app_dir() else { return };
+    if marker.exists() {
+        return;
+    }
+    let cloud = cloud.to_path_buf();
+    // Not on the main thread, as Apple asks of `setUbiquitous`.
+    let moved = std::thread::spawn(move || {
+        let Ok(entries) = std::fs::read_dir(&local) else {
+            return true;
+        };
+        // SAFETY: the shared file manager, usable from any thread.
+        let manager: *mut AnyObject = unsafe { msg_send![class!(NSFileManager), defaultManager] };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            // Hidden files, and the inbox where other apps' files are handed over.
+            if name.to_string_lossy().starts_with('.') || name == "Inbox" {
+                continue;
+            }
+            let target = cloud.join(&name);
+            if target.exists() {
+                continue;
+            }
+            let (Some(from), Some(to)) = (file_url(&entry.path()), file_url(&target)) else {
+                continue;
+            };
+            // SAFETY: live URLs and file manager; a failure leaves the file where it was.
+            let _: bool = unsafe {
+                msg_send![
+                    manager,
+                    setUbiquitous: true,
+                    itemAtURL: &*from,
+                    destinationURL: &*to,
+                    error: std::ptr::null_mut::<*mut AnyObject>(),
+                ]
+            };
+        }
+        true
+    })
+    .join()
+    .unwrap_or(false);
+    if moved {
+        if let Some(dir) = marker.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&marker, b"");
+    }
+}
+
+/// Watches `dir` for a minute while iCloud brings its files down, telling the
+/// app each time more have arrived so the file browser shows them.
+fn watch_arrivals(dir: PathBuf) {
+    fn waiting(dir: &std::path::Path, depth: usize) -> usize {
+        let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+        entries
+            .flatten()
+            .map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') && name.ends_with(".icloud") {
+                    1
+                } else if depth > 0 && !name.starts_with('.') && entry.path().is_dir() {
+                    waiting(&entry.path(), depth - 1)
+                } else {
+                    0
+                }
+            })
+            .sum()
+    }
+    std::thread::spawn(move || {
+        let mut before = waiting(&dir, 3);
+        for _ in 0..60 {
+            if before == 0 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let now = waiting(&dir, 3);
+            if now < before {
+                send(AppEvent::Arrived);
+            }
+            before = now;
+        }
+    });
+}
+
+fn app_dir() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("HOME")?).join("Documents"))
+}
+
+/// Where the chosen folder is remembered, as a bookmark the system can turn
+/// back into the folder, with leave to use it, at the next launch.
+fn bookmark_path() -> Option<PathBuf> {
+    Some(support_dir()?.join("folder.bookmark"))
+}
+
+/// Writes down `url` to come back to.
+///
+/// # Safety
+/// `url` is a live NSURL whose security-scoped access has been started.
+unsafe fn remember(url: &NSURL) {
+    let Some(path) = bookmark_path() else { return };
+    // SAFETY: plain calls on a live NSURL; nil (a failure) is checked.
+    unsafe {
+        let data: *mut NSData = msg_send![
+            url,
+            bookmarkDataWithOptions: 0usize,
+            includingResourceValuesForKeys: std::ptr::null::<AnyObject>(),
+            relativeToURL: std::ptr::null::<AnyObject>(),
+            error: std::ptr::null_mut::<*mut AnyObject>(),
+        ];
+        if let Some(data) = data.as_ref() {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(&path, data.bytes());
+        }
+    }
+}
+
+/// Takes up the folder chosen at an earlier launch, if there was one and it
+/// is still there; otherwise stet's folder in iCloud Drive, if there is
+/// iCloud. Call before anything asks where documents are.
+pub fn restore_folder() {
+    if restore_bookmark() {
+        return;
+    }
+    if let Some(cloud) = cloud_dir() {
+        move_to_cloud(&cloud);
+        fetch(&cloud);
+        watch_arrivals(cloud);
+    }
+}
+
+/// Takes up the folder chosen at an earlier launch: whether there was one,
+/// still there and still allowed.
+fn restore_bookmark() -> bool {
+    let Some(bytes) = bookmark_path().and_then(|path| std::fs::read(path).ok()) else {
+        return false;
+    };
+    // SAFETY: the data is copied into a new NSData; resolving it gives a
+    // URL or nil, checked before use.
+    unsafe {
+        let data = NSData::with_bytes(&bytes);
+        let mut stale = Bool::NO;
+        let url: *mut NSURL = msg_send![
+            class!(NSURL),
+            URLByResolvingBookmarkData: &*data,
+            options: 0usize,
+            relativeToURL: std::ptr::null::<AnyObject>(),
+            bookmarkDataIsStale: &mut stale,
+            error: std::ptr::null_mut::<*mut AnyObject>(),
+        ];
+        let Some(url) = url.as_ref() else { return false };
+        let allowed: bool = msg_send![url, startAccessingSecurityScopedResource];
+        let Some(path) = url.path().map(|path| PathBuf::from(path.to_string())) else {
+            return false;
+        };
+        if !allowed || !path.is_dir() {
+            return false;
+        }
+        if stale.as_bool() {
+            remember(url);
+        }
+        fetch(&path);
+        watch_arrivals(path.clone());
+        *FOLDER.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(path);
+    }
+    true
+}
+
+/// Asks iCloud for the files in `dir` that are only in the cloud so far, a
+/// few levels down, so they are there to open. They arrive in their own time.
+fn fetch(dir: &std::path::Path) {
+    fn walk(dir: &std::path::Path, depth: usize, budget: &mut usize, manager: *mut AnyObject) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            if *budget == 0 {
+                return;
+            }
+            *budget -= 1;
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // A file not yet downloaded shows as `.name.icloud` beside where it will be.
+            let target = match name.strip_prefix('.').and_then(|rest| rest.strip_suffix(".icloud")) {
+                Some(real) => dir.join(real),
+                None if path.is_dir() && !name.starts_with('.') => {
+                    if depth > 0 {
+                        walk(&path, depth - 1, budget, manager);
+                    }
+                    continue;
+                }
+                None => path,
+            };
+            let url = file_url(&target);
+            // SAFETY: a live file manager and URL; errors are left unread.
+            unsafe {
+                if let Some(url) = url {
+                    let _: bool = msg_send![
+                        manager,
+                        startDownloadingUbiquitousItemAtURL: &*url,
+                        error: std::ptr::null_mut::<*mut AnyObject>(),
+                    ];
+                }
+            }
+        }
+    }
+    // SAFETY: the shared file manager, usable from any thread.
+    let manager: *mut AnyObject = unsafe { msg_send![class!(NSFileManager), defaultManager] };
+    let mut budget = 2000;
+    walk(dir, 3, &mut budget, manager);
+}
+
+/// Shows the system's folder picker, over stet's window: iCloud Drive, On My
+/// iPhone, and any other place Files knows. The choice comes back as
+/// `AppEvent::Folder`.
+pub fn choose_folder() {
+    let Some(window) = SCENES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).window else {
+        return;
+    };
+    let Some(&delegate) = DELEGATE.get() else { return };
+    // SAFETY: the window is live and has the windowing library's view
+    // controller; the picker is made, given its delegate (kept for the life
+    // of the app) and presented on the main thread.
+    unsafe {
+        let controller: *mut AnyObject = msg_send![window as *mut AnyObject, rootViewController];
+        if controller.is_null() {
+            return;
+        }
+        let folder: *mut AnyObject = msg_send![class!(UTType), typeWithIdentifier: &*string("public.folder")];
+        if folder.is_null() {
+            return;
+        }
+        let types: Retained<AnyObject> = msg_send_id![class!(NSArray), arrayWithObject: folder];
+        let picker: *mut AnyObject = msg_send![class!(UIDocumentPickerViewController), alloc];
+        let picker: *mut AnyObject = msg_send![picker, initForOpeningContentTypes: &*types];
+        if picker.is_null() {
+            return;
+        }
+        let _: () = msg_send![picker, setDelegate: delegate as *mut AnyObject];
+        let _: () = msg_send![picker, setAllowsMultipleSelection: false];
+        if let Some(home) = documents_dir().and_then(|dir| file_url(&dir)) {
+            let _: () = msg_send![picker, setDirectoryURL: &*home];
+        }
+        let _: () = msg_send![
+            controller,
+            presentViewController: picker,
+            animated: true,
+            completion: std::ptr::null::<AnyObject>(),
+        ];
+        let _: () = msg_send![picker, release];
+    }
+}
+
+extern "C" fn folder_picked(_this: &AnyObject, _cmd: Sel, _picker: *mut AnyObject, urls: *mut AnyObject) {
+    // SAFETY: the system passes a live array of NSURL.
+    unsafe {
+        if urls.is_null() {
+            return;
+        }
+        let url: *mut NSURL = msg_send![urls, firstObject];
+        let Some(url) = url.as_ref() else { return };
+        // Held for as long as stet runs, and again at each launch.
+        let _: bool = msg_send![url, startAccessingSecurityScopedResource];
+        let Some(path) = url.path().map(|path| PathBuf::from(path.to_string())) else {
+            return;
+        };
+        remember(url);
+        fetch(&path);
+        watch_arrivals(path.clone());
+        *FOLDER.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(path.clone());
+        let _ = std::env::set_current_dir(&path);
+        send(AppEvent::Folder(path));
+    }
+}
+
+/// The app delegate: the target of the toolbar's buttons and the folder
+/// picker's delegate. An address; made once and kept.
+static DELEGATE: OnceLock<usize> = OnceLock::new();
+
+/// The view above the on-screen keyboard, made the first time it is asked for.
+static ACCESSORY: OnceLock<usize> = OnceLock::new();
+
+extern "C" fn toolbar_pressed(_this: &AnyObject, _cmd: Sel, sender: *mut AnyObject) {
+    // SAFETY: the sender is the button pressed; its tag is its place in `TOOLBAR`.
+    let tag: isize = unsafe { msg_send![sender, tag] };
+    if let Some((_, _, command)) = usize::try_from(tag).ok().and_then(|tag| TOOLBAR.get(tag)) {
+        send(AppEvent::Command(command.to_string()));
+    }
+}
+
+extern "C" fn dismiss_pressed(_this: &AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
+    send(AppEvent::DismissKeyboard);
+}
+
+/// A button showing the system symbol `symbol`, sending `action` to the
+/// delegate.
+///
+/// # Safety
+/// On the main thread, with the delegate made.
+unsafe fn symbol_button(symbol: &str, label: &str, action: Sel, tag: isize, frame: CGRect) -> *mut AnyObject {
+    // SAFETY: UIKit class methods and setters on the new button; a missing
+    // symbol is a nil image, which leaves the button blank but harmless.
+    unsafe {
+        let button: *mut AnyObject = msg_send![class!(UIButton), buttonWithType: 1isize];
+        let image: *mut AnyObject = msg_send![class!(UIImage), systemImageNamed: &*string(symbol)];
+        let _: () = msg_send![button, setImage: image, forState: 0usize];
+        let _: () = msg_send![button, setFrame: frame];
+        let _: () = msg_send![button, setTag: tag];
+        let _: () = msg_send![button, setAccessibilityLabel: &*string(label)];
+        let target = DELEGATE.get().copied().unwrap_or(0) as *mut AnyObject;
+        // UIControlEventTouchUpInside.
+        let _: () = msg_send![button, addTarget: target, action: action, forControlEvents: 1usize << 6];
+        button
+    }
+}
+
+/// `inputAccessoryView` for the windowing library's view: a bar of
+/// formatting buttons that scrolls sideways, and at its end, always in
+/// reach, the button that puts the keyboard away.
+extern "C" fn accessory(_this: &AnyObject, _cmd: Sel) -> *mut AnyObject {
+    if let Some(&view) = ACCESSORY.get() {
+        return view as *mut AnyObject;
+    }
+    const HEIGHT: f64 = 44.0;
+    const BUTTON: f64 = 44.0;
+    let rect = |x: f64, width: f64| {
+        CGRect::new(
+            objc2_foundation::CGPoint::new(x, 0.0),
+            objc2_foundation::CGSize::new(width, HEIGHT),
+        )
+    };
+    // SAFETY: UIKit views made, laid out and kept on the main thread, where
+    // the system asks for the accessory view. Kept for the life of the app.
+    unsafe {
+        let width = 320.0;
+        // A toolbar for its background and divider, which match the keyboard's.
+        let bar: *mut AnyObject = msg_send![class!(UIToolbar), alloc];
+        let bar: *mut AnyObject = msg_send![bar, initWithFrame: rect(0.0, width)];
+        // Flexible width.
+        let _: () = msg_send![bar, setAutoresizingMask: 1usize << 1];
+        let scroll: *mut AnyObject = msg_send![class!(UIScrollView), alloc];
+        let scroll: *mut AnyObject = msg_send![scroll, initWithFrame: rect(0.0, width - BUTTON - 4.0)];
+        let _: () = msg_send![scroll, setAutoresizingMask: 1usize << 1];
+        let _: () = msg_send![scroll, setShowsHorizontalScrollIndicator: false];
+        let _: () = msg_send![scroll, setAlwaysBounceHorizontal: true];
+        for (index, (symbol, label, _)) in TOOLBAR.iter().enumerate() {
+            let button = symbol_button(
+                symbol,
+                label,
+                sel!(stetFormat:),
+                index as isize,
+                rect(4.0 + index as f64 * BUTTON, BUTTON),
+            );
+            let _: () = msg_send![scroll, addSubview: button];
+        }
+        let content = objc2_foundation::CGSize::new(8.0 + TOOLBAR.len() as f64 * BUTTON, HEIGHT);
+        let _: () = msg_send![scroll, setContentSize: content];
+        let _: () = msg_send![bar, addSubview: scroll];
+        let dismiss = symbol_button(
+            "keyboard.chevron.compact.down",
+            "Hide keyboard",
+            sel!(stetDismiss:),
+            -1,
+            rect(width - BUTTON - 4.0, BUTTON),
+        );
+        // Flexible left margin: it stays at the right edge.
+        let _: () = msg_send![dismiss, setAutoresizingMask: 1usize];
+        let _: () = msg_send![bar, addSubview: dismiss];
+        let _ = ACCESSORY.set(bar as usize);
+        bar
+    }
 }
 
 /// Settings, themes and recovery: kept, but out of the way of Files.

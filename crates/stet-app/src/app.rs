@@ -57,6 +57,18 @@ enum Wake {
     /// when the keys came back up.
     #[cfg(target_os = "ios")]
     HardKey(Option<KeyEvent>),
+    /// A formatting button above the on-screen keyboard: a `:command`.
+    #[cfg(target_os = "ios")]
+    Command(String),
+    /// The button above the on-screen keyboard that puts it away.
+    #[cfg(target_os = "ios")]
+    DismissKeyboard,
+    /// A folder chosen to work in.
+    #[cfg(target_os = "ios")]
+    Folder(std::path::PathBuf),
+    /// Files came down from iCloud: the file browser looks again.
+    #[cfg(target_os = "ios")]
+    Arrived,
 }
 
 /// A finger on the screen.
@@ -464,6 +476,7 @@ impl Running {
         {
             use winit::platform::ios::WindowExtIOS;
             view.reduce_motion = crate::ios::reduce_motion();
+            view.soft_keyboard = true;
             window.recognize_pinch_gesture(true);
         }
         let mut running = Running {
@@ -834,6 +847,15 @@ impl Running {
                         }
                     }
                 }
+                Effect::ChooseFolder => {
+                    #[cfg(target_os = "ios")]
+                    crate::ios::choose_folder();
+                    #[cfg(not(target_os = "ios"))]
+                    if let Some(dir) = platform::pick_folder() {
+                        let _ = std::env::set_current_dir(&dir);
+                        self.session.editor.set_folder(dir);
+                    }
+                }
                 Effect::SaveAsDialog => {
                     self.save_as();
                 }
@@ -1057,6 +1079,12 @@ impl Running {
             Some(Target::Sidebar) => editor.sidebar.focused = true,
             Some(Target::MenuHint) => editor.open_palette(PaletteKind::Help),
             Some(Target::KeyboardDone) => self.keyboard_wanted = false,
+            Some(Target::Edit) => {
+                self.keyboard_wanted = true;
+                // Asked for again even if it is thought to be up: the system
+                // may have put it away since.
+                self.ime_allowed = false;
+            }
             Some(Target::SidebarScrim) => {
                 editor.sidebar.visible = false;
                 editor.sidebar.focused = false;
@@ -1219,14 +1247,13 @@ impl Running {
         }
     }
 
-    /// A finger touched a place and lifted: a click there, which in the
-    /// text also asks for the keyboard.
+    /// A finger touched a place and lifted: a click there. The keyboard
+    /// comes only for `edit`; once typing, a tap in the text keeps it up.
     fn tap(&mut self, event_loop: &ActiveEventLoop) {
         let view = &self.session.view;
         let target = view.target_at(self.mouse.0, self.mouse.1);
         let drawer = view.drawer();
-        if target.is_none() && view.retouch.is_none() {
-            self.keyboard_wanted = true;
+        if target.is_none() && view.retouch.is_none() && self.keyboard_wanted {
             // Asked for again even if it is thought to be up: the system
             // may have put it away since.
             self.ime_allowed = false;
@@ -1677,6 +1704,27 @@ impl ApplicationHandler<Wake> for App {
                     running.key(key, event_loop);
                 }
             }
+            #[cfg(target_os = "ios")]
+            Wake::Command(command) => {
+                running.session.editor.run_command(&command);
+                let effects = running.session.settle();
+                running.effects(effects, event_loop);
+            }
+            #[cfg(target_os = "ios")]
+            Wake::DismissKeyboard => {
+                running.keyboard_wanted = false;
+                running.after_input();
+            }
+            #[cfg(target_os = "ios")]
+            Wake::Folder(dir) => {
+                running.session.editor.set_folder(dir);
+                running.after_input();
+            }
+            #[cfg(target_os = "ios")]
+            Wake::Arrived => {
+                running.session.editor.refresh_sidebar();
+                running.after_input();
+            }
             Wake::Request(id, request, reply) => running.request(id, &request, reply, event_loop),
             Wake::Gone(id) => {
                 running.waiters.retain(|waiter| waiter.id != id);
@@ -1697,6 +1745,10 @@ impl ApplicationHandler<Wake> for App {
                     crate::ios::AppEvent::Open(files) => Wake::Opened(files),
                     crate::ios::AppEvent::Keyboard => Wake::Keyboard,
                     crate::ios::AppEvent::Key(key) => Wake::HardKey(key),
+                    crate::ios::AppEvent::Command(name) => Wake::Command(name),
+                    crate::ios::AppEvent::DismissKeyboard => Wake::DismissKeyboard,
+                    crate::ios::AppEvent::Folder(dir) => Wake::Folder(dir),
+                    crate::ios::AppEvent::Arrived => Wake::Arrived,
                 });
             });
         }

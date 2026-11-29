@@ -12,7 +12,7 @@ A quiet place to write Markdown. This note is yours to edit or delete.
 
 ## Your documents
 
-Stet keeps documents in its own folder, which the Files app shows as **Stet** under *On My iPhone* or *On My iPad*. Put Markdown files there and they appear in the file browser: **menu**, then *Show or hide the file browser*.
+Stet keeps documents in its own folder in iCloud Drive, which the Files app shows as **Stet**, so they follow you to every device on your account. Put Markdown files there and they appear in the file browser: **menu**, then *Show or hide the file browser*. To work somewhere else, **menu**, then *Open a folder…*.
 
 Changes to a document are saved when you leave the app. A new page is saved as `Untitled.md` when you close it; *Go to file…* in the menu finds it again.
 
