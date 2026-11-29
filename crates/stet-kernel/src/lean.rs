@@ -30,7 +30,7 @@ use crate::kernel::{Cell, Command, Emit, Event, RunId, Status, aborted};
 use crate::output::Output;
 use crate::spec::{Backend, Spec};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -214,6 +214,41 @@ fn skip_block_comment(text: &str) -> &str {
     ""
 }
 
+/// The imports `code` begins with, as one key (`""` for none), and where
+/// they end: everything before that is imports, blank lines and comments.
+fn header(code: &str) -> (String, usize) {
+    let mut key = Vec::new();
+    let mut end = 0;
+    let mut rest = code;
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = after.split_once('\n').map_or("", |(_, next)| next);
+            continue;
+        }
+        if rest.starts_with("/-") {
+            rest = skip_block_comment(rest);
+            continue;
+        }
+        let word = rest.split(|c: char| c.is_whitespace()).next().unwrap_or("");
+        if word != "import" && word != "prelude" {
+            break;
+        }
+        let (line, next) = rest.split_once('\n').unwrap_or((rest, ""));
+        key.push(line.trim_end().to_string());
+        rest = next;
+        end = code.len() - rest.len();
+    }
+    (key.join("\n"), end)
+}
+
+/// `code` with its first `end` bytes (its imports) blanked to the newlines
+/// in them, so what Lean says about the rest is on the cell's own lines.
+fn without_header(code: &str, end: usize) -> String {
+    let lines = code[..end].matches('\n').count();
+    format!("{}{}", "\n".repeat(lines), &code[end..])
+}
+
 enum Ended {
     Restart,
     Shutdown,
@@ -235,6 +270,11 @@ struct Session {
     stderr: Arc<Mutex<String>>,
     chain: Chain,
     count: usize,
+    /// An environment with just these imports in it, by [`header`] key.
+    /// Each one the REPL makes holds its own copy of every module imported
+    /// (hundreds of megabytes even for `Init` alone) and is never freed, so
+    /// a cell that starts afresh starts in one of these instead.
+    bases: HashMap<String, u64>,
 }
 
 impl Session {
@@ -318,6 +358,7 @@ impl Session {
             stderr,
             chain: Chain::default(),
             count: 0,
+            bases: HashMap::new(),
         };
         // An empty command: the REPL answers once Lean is loaded, and fails
         // here, not on the first cell, when it cannot run at all.
@@ -330,7 +371,12 @@ impl Session {
             }
         };
         match answered {
-            Some(Ok(_)) => Ok(session),
+            Some(Ok(answer)) => {
+                if let Some(env) = answer.get("env").and_then(Value::as_u64) {
+                    session.bases.insert(String::new(), env);
+                }
+                Ok(session)
+            }
             Some(Err(garbled)) => {
                 session.kill();
                 Err(format!("the Lean REPL said something that is not JSON: {garbled}"))
@@ -381,7 +427,29 @@ impl Session {
         if !forgotten.is_empty() {
             emit.send(Event::Forgotten(forgotten));
         }
-        let mut command = json!({ "cmd": run.code });
+        // A cell that starts afresh starts in the environment its imports
+        // made the first time; imports that fail run with the cell, so it
+        // shows what went wrong.
+        let (before, code) = match before {
+            Some(env) => (Some(env), run.code.clone()),
+            None => {
+                let (key, end) = header(&run.code);
+                match self.base(&key, inbox, queue).await {
+                    Ok(Some(env)) => (Some(env), without_header(&run.code, end)),
+                    Ok(None) => (None, run.code.clone()),
+                    Err(waited) => {
+                        let stopped = Event::Finished {
+                            run: run.id,
+                            status: Status::Error,
+                            count: None,
+                            took: None,
+                        };
+                        return self.cut_short(run.id, waited, stopped, emit);
+                    }
+                }
+            }
+        };
+        let mut command = json!({ "cmd": code });
         if let Some(env) = before {
             command["env"] = json!(env);
         }
@@ -437,6 +505,32 @@ impl Session {
     }
 
     /// A run that ended without its answer: interrupted, or the session is over.
+    /// The environment with just the imports `key` names, made once.
+    /// `None` when Lean could not import them.
+    async fn base(
+        &mut self,
+        key: &str,
+        inbox: &mut UnboundedReceiver<Command>,
+        queue: &mut VecDeque<Run>,
+    ) -> Result<Option<u64>, Waited> {
+        if let Some(&env) = self.bases.get(key) {
+            return Ok(Some(env));
+        }
+        if let Err(why) = self.send(&json!({ "cmd": key })).await {
+            return Err(Waited::Ended(Ended::Died(why)));
+        }
+        let answer = match self.wait(inbox, queue).await {
+            Waited::Answer(answer) => answer,
+            waited => return Err(waited),
+        };
+        let (_, failed) = outputs(&answer, false);
+        let env = answer.get("env").and_then(Value::as_u64).filter(|_| !failed);
+        if let Some(env) = env {
+            self.bases.insert(key.to_string(), env);
+        }
+        Ok(env)
+    }
+
     fn cut_short(&self, run: RunId, waited: Waited, interrupted: Event, emit: &Emit) -> Option<Ended> {
         match waited {
             Waited::Interrupted => {
@@ -630,6 +724,17 @@ mod tests {
         assert!(!imports("-- import Mathlib\n#eval 1"));
         assert!(!imports("/- import Mathlib -/ #eval 1"));
         assert!(!imports(""));
+    }
+
+    #[test]
+    fn a_header_is_its_imports_and_where_they_end() {
+        assert_eq!(header("#eval 1"), (String::new(), 0));
+        let code = "-- notes\nimport Mathlib\n/- more -/\nimport Std.Data  \n\ndef x := 1\n";
+        let (key, end) = header(code);
+        assert_eq!(key, "import Mathlib\nimport Std.Data");
+        assert_eq!(&code[end..], "\ndef x := 1\n");
+        assert_eq!(without_header(code, end), "\n\n\n\n\ndef x := 1\n");
+        assert_eq!(header("import Init").0, "import Init");
     }
 
     #[test]
