@@ -34,6 +34,9 @@ pub(super) struct Cx<'a> {
     pub files: Option<&'a std::path::Path>,
     pub size: f32,
     pub small: f32,
+    /// What the cell is known by across edits ([`stet_core::notebook::Cell::fold_key`]),
+    /// so what is folded in its outputs stays folded.
+    pub cell: String,
 }
 
 /// Draws one form of an output into rows, or says it cannot (`false`).
@@ -110,6 +113,8 @@ pub(super) enum Row {
         rule: bool,
         /// How wide a band or rule is, if not the whole column.
         span: Option<f32>,
+        /// A click on it folds or unfolds what this key names.
+        toggle: Option<u64>,
     },
     Picture(Shown),
     Gap(f32),
@@ -225,6 +230,7 @@ impl View {
             files: files.as_deref(),
             size,
             small,
+            cell: book.cells[cell].fold_key(),
         };
 
         let mut rows = vec![Row::Gap((m.line * 0.25).round())];
@@ -309,6 +315,7 @@ impl View {
             band: false,
             rule: false,
             span: None,
+            toggle: None,
         }
     }
 
@@ -340,37 +347,70 @@ impl View {
                 .as_array()
                 .map(|goals| goals.iter().filter_map(Value::as_str).map(str::to_string).collect())
         };
+        let fold_key = |parts: &[&dyn std::fmt::Display]| {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            cx.cell.hash(&mut hasher);
+            for part in parts {
+                part.to_string().hash(&mut hasher);
+            }
+            hasher.finish()
+        };
         let mut shown = 0;
-        let total: usize = proofs
-            .iter()
-            .map(|proof| proof.get("steps").and_then(Value::as_array).map_or(0, Vec::len))
-            .sum();
         for (at, proof) in proofs.iter().enumerate() {
             if at > 0 {
                 rows.push(Row::Gap(cx.small));
             }
+            let name = proof.get("name").and_then(Value::as_str).unwrap_or_default();
+            let proof_key = fold_key(&[&"proof", &at, &name]);
+            let proof_shut = self.proof_folds.contains(&proof_key);
             let complete = proof.get("complete").and_then(Value::as_bool) == Some(true);
             let mark = if complete { "✓" } else { "…" };
-            let heading = format!("{mark} {}", stet_kernel::proof_heading(proof));
+            let arrow = if proof_shut { "▸" } else { "▾" };
+            let heading = format!("{arrow} {mark} {}", stet_kernel::proof_heading(proof));
             let rgb = if complete { c.insert } else { c.muted };
-            rows.push(self.text_row(cx.ed, &heading, rgb, cx.small, Face::Ui, true));
+            rows.push(self.toggle_row(cx.ed, &heading, rgb, cx.small, Face::Ui, true, proof_key));
+            if proof_shut {
+                continue;
+            }
             let steps = proof
                 .get("steps")
                 .and_then(Value::as_array)
                 .map_or(&[][..], Vec::as_slice);
+            let depth_of = |step: &Value| step.get("depth").and_then(Value::as_u64).unwrap_or(0) as usize;
+            // Steps deeper than this are inside a folded step.
+            let mut hidden_below: Option<usize> = None;
             for (n, step) in steps.iter().enumerate() {
+                let depth = depth_of(step);
+                match hidden_below {
+                    Some(fold) if depth > fold => continue,
+                    _ => hidden_below = None,
+                }
                 if shown == MAX_STEPS {
-                    let more = format!("… {} more steps", total - shown);
-                    rows.push(self.text_row(cx.ed, &more, c.muted, cx.small, Face::Ui, false));
+                    rows.push(self.text_row(cx.ed, "… more steps", c.muted, cx.small, Face::Ui, false));
                     return true;
                 }
                 shown += 1;
-                let depth = step.get("depth").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let pad = "   ".repeat(depth);
                 let tactic = step.get("tactic").and_then(Value::as_str).unwrap_or_default();
+                let step_key = fold_key(&[&"step", &at, &name, &n, &tactic]);
+                let shut = self.proof_folds.contains(&step_key);
+                let inner = steps.get(n + 1).is_some_and(|next| depth_of(next) > depth);
                 rows.push(Row::Gap((cx.small * 0.35).round()));
-                let line = format!("{pad}{:>2}  {}", n + 1, stet_kernel::tactic_line(tactic));
-                rows.push(self.text_row(cx.ed, &line, c.link, cx.size, Face::Mono, true));
+                let arrow = if shut { "▸" } else { "▾" };
+                let tail = match (shut, inner) {
+                    (true, true) => {
+                        let count = steps[n + 1..].iter().take_while(|s| depth_of(s) > depth).count();
+                        format!("   ({count} inside)")
+                    }
+                    _ => String::new(),
+                };
+                let line = format!("{pad}{arrow}{:>2}  {}{tail}", n + 1, stet_kernel::tactic_line(tactic));
+                rows.push(self.toggle_row(cx.ed, &line, c.link, cx.size, Face::Mono, true, step_key));
+                if shut {
+                    hidden_below = Some(depth);
+                    continue;
+                }
                 let before = goals(step, "before").unwrap_or_default();
                 for (g, goal) in before.iter().enumerate() {
                     if g > 0 {
@@ -378,7 +418,7 @@ impl View {
                     }
                     for line in goal.lines() {
                         let rgb = if line.starts_with('⊢') { c.text } else { c.muted };
-                        rows.push(self.text_row(cx.ed, &format!("{pad}    {line}"), rgb, cx.size, Face::Mono, false));
+                        rows.push(self.text_row(cx.ed, &format!("{pad}     {line}"), rgb, cx.size, Face::Mono, false));
                     }
                 }
                 let said: Vec<(String, Rgb)> = match step.get("result").and_then(Value::as_str) {
@@ -402,11 +442,28 @@ impl View {
                     _ => Vec::new(),
                 };
                 for (text, rgb) in said {
-                    rows.push(self.text_row(cx.ed, &format!("{pad}  {text}"), rgb, cx.size, Face::Mono, false));
+                    rows.push(self.text_row(cx.ed, &format!("{pad}   {text}"), rgb, cx.size, Face::Mono, false));
                 }
             }
         }
         true
+    }
+
+    /// A row that folds or unfolds what `fold` names when clicked.
+    #[allow(clippy::too_many_arguments)]
+    fn toggle_row(&mut self, ed: &Editor, text: &str, rgb: Rgb, size: f32, face: Face, bold: bool, fold: u64) -> Row {
+        let mut row = self.text_row(ed, text, rgb, size, face, bold);
+        if let Row::Text { toggle, .. } = &mut row {
+            *toggle = Some(fold);
+        }
+        row
+    }
+
+    /// Fold or unfold a proof, or a step of one, in a Lean cell's output.
+    pub fn toggle_proof(&mut self, fold: u64) {
+        if !self.proof_folds.remove(&fold) {
+            self.proof_folds.insert(fold);
+        }
     }
 
     fn table_render(&mut self, cx: &Cx, _: &str, value: &Value, rows: &mut Vec<Row>) -> bool {
@@ -815,9 +872,17 @@ impl View {
                     band,
                     rule,
                     span,
+                    toggle,
                 } => {
                     let wide = span.map_or(m.column - inset, |span| (span + pad).min(m.column - inset));
                     if y + height >= m.top && y < m.bottom {
+                        if let Some(fold) = toggle {
+                            let width = self.layouts[&key].rows[0].width;
+                            let seen = clipped([m.left + inset, y, width, height]);
+                            if seen[3] > 0.0 {
+                                self.targets.push((seen, super::Target::ProofFold(fold)));
+                            }
+                        }
                         if band {
                             layer.back.push(Quad {
                                 rect: clipped([m.left + inset - pad * 0.5, y, wide + pad, height]),

@@ -4,7 +4,7 @@ kernel: lean
 
 # Proofs, step by step
 
-A cell marked `.steps` shows every tactic, the goal it was given, and what it changed: hypotheses and goals it took away (−) and brought (+), or a tick where it closed a goal.
+A cell marked `.steps` shows every tactic, the goal it was given, and what it changed: hypotheses and goals it took away (−) and brought (+), or a tick where it closed a goal. Click a proof's heading to fold it to one line, or a step to fold its goals and the steps inside it.
 
 ## Taking a conjunction apart
 

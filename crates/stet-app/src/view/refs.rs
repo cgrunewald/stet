@@ -346,6 +346,7 @@ impl View {
             files: None,
             size,
             small,
+            cell: format!("chart:{line}"),
         };
         match serde_json::from_str::<Value>(&spec) {
             Ok(spec) => {
@@ -424,6 +425,7 @@ impl View {
                     band,
                     rule,
                     span,
+                    ..
                 } => {
                     let wide = span.unwrap_or(inner);
                     if band {
