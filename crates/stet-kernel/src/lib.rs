@@ -16,8 +16,13 @@
 //!   says when it answers.
 //! - [`Kernel::execute`]: queue code, get a [`RunId`] back; its
 //!   [`Output`]s and [`Event::Finished`] carry that id.
+//!
+//! Lean 4 runs through the Lean REPL (`leanprover-community/repl`), which
+//! keeps definitions from one cell to the next as a kernel does; without it,
+//! `lean --stdin` runs each cell alone.
 
 mod kernel;
+mod lean;
 mod output;
 mod runner;
 mod spec;

@@ -184,6 +184,13 @@ fold only when asked, since it changes what they see.
 - Python, R and Julia cells run on Jupyter kernels and share variables
   within the document. `sh`, `node`, `sql` (duckdb, sqlite3), `ruby` and the
   like run each cell as a fresh process.
+- `lean` cells run on the Lean REPL (`$STET_LEAN_REPL`, or `lean-repl` /
+  `repl` on the PATH) and keep definitions from cell to cell; running a cell
+  again starts from the state before it, so redefining is fine. Inside a Lake
+  project it runs under `lake env`, so `import Mathlib` works. A cell that
+  starts with `import` starts afresh. Interrupting restarts the REPL. Without
+  the REPL, `lean --stdin` runs each cell alone. Errors come back as
+  `error at LINE:COL`, with lines counted within the cell.
 - Runs are attributed: the output says "run by Claude" (`--author` changes
   it). Prefer `run N` over `run` when one cell answers the question; a full
   run can be slow and changes what the user sees.

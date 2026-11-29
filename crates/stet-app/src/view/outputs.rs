@@ -188,7 +188,9 @@ fn status_line(slot: &Slot, stale: bool) -> String {
             .map_or("failed".to_string(), |ms| format!("failed after {}", seconds(ms))),
         Status::Aborted => "not run".to_string(),
     });
-    if stale {
+    if stale && slot.forgotten {
+        parts.push("cell above ran again".to_string());
+    } else if stale {
         parts.push("code changed since".to_string());
     }
     if let Some(who) = &slot.ran_by {
