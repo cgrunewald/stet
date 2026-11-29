@@ -81,15 +81,20 @@ pub enum Event {
         /// How long it ran, from starting to its last output, if it started.
         took: Option<Duration>,
     },
+    /// What these cells (keys given to [`Kernel::execute_cell`]) defined is
+    /// no longer in the kernel's state: a cell above them ran again, and
+    /// they must run again to bring it back. Only Lean says this.
+    Forgotten(Vec<u64>),
     /// The kernel could not start, or exited. Runs it had are finished as
     /// [`Status::Aborted`] first. [`Kernel::restart`] starts it again.
     Died(String),
 }
 
 pub(crate) enum Command {
-    /// A run, and whether it is quiet: kept out of the history and the
-    /// execution count, with no result published.
-    Execute(RunId, String, bool),
+    /// A run, whether it is quiet (kept out of the history and the
+    /// execution count, with no result published), and the cell it is from,
+    /// if the caller said.
+    Execute(RunId, String, bool, Option<u64>),
     Interrupt,
     Restart,
     Shutdown,
@@ -120,6 +125,7 @@ impl Kernel {
                 .spawn(move || match &spec.backend {
                     Backend::Jupyter(_) => work(spec, cwd, inbox, emit),
                     Backend::Runner { .. } => crate::runner::work(spec, cwd, inbox, emit),
+                    Backend::Lean { .. } => crate::lean::work(spec, cwd, inbox, emit),
                 })
                 .ok()
         };
@@ -140,7 +146,19 @@ impl Kernel {
     /// arrive as events carrying the returned id.
     pub fn execute(&self, code: &str) -> RunId {
         let run = self.next_run.fetch_add(1, Ordering::Relaxed);
-        let _ = self.commands.send(Command::Execute(run, code.to_string(), false));
+        let _ = self.commands.send(Command::Execute(run, code.to_string(), false, None));
+        run
+    }
+
+    /// Queue a cell's code to run, naming the cell by a key that stays the
+    /// same while it is edited (stet's slot id). Most kernels ignore the key.
+    /// Lean uses it to run a cell again on the state from before its last
+    /// run, so that defining something a second time is not an error.
+    pub fn execute_cell(&self, code: &str, cell: u64) -> RunId {
+        let run = self.next_run.fetch_add(1, Ordering::Relaxed);
+        let _ = self
+            .commands
+            .send(Command::Execute(run, code.to_string(), false, Some(cell)));
         run
     }
 
@@ -149,7 +167,7 @@ impl Kernel {
     /// what it prints. For looking at the kernel's state, not changing it.
     pub fn execute_quietly(&self, code: &str) -> RunId {
         let run = self.next_run.fetch_add(1, Ordering::Relaxed);
-        let _ = self.commands.send(Command::Execute(run, code.to_string(), true));
+        let _ = self.commands.send(Command::Execute(run, code.to_string(), true, None));
         run
     }
 
@@ -515,7 +533,7 @@ impl Session {
         loop {
             tokio::select! {
                 command = inbox.recv() => match command {
-                    Some(Command::Execute(run, code, quiet)) => self.execute(run, code, quiet, emit).await,
+                    Some(Command::Execute(run, code, quiet, _)) => self.execute(run, code, quiet, emit).await,
                     Some(Command::Interrupt) => self.interrupt().await,
                     Some(Command::Restart) => {
                         self.abort_all(emit);

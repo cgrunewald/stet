@@ -482,6 +482,15 @@ impl Editor {
 
     // ----- reports from the shell ---------------------------------------
 
+    /// What these slots' runs defined is gone from the kernel: they show
+    /// as stale until they run again.
+    pub fn notebook_forgotten(&mut self, doc: u64, uids: &[u64]) {
+        if let Some(book) = self.books.get_mut(&doc) {
+            book.notebook.forgotten(uids);
+            book.matches = book.notebook.matching(&book.cells);
+        }
+    }
+
     pub fn notebook_started(&mut self, doc: u64, uid: u64) {
         if let Some(book) = self.books.get_mut(&doc) {
             book.notebook.started(uid, now_ms());

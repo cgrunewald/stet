@@ -5,8 +5,12 @@
 //! and whatever `jupyter --paths` adds (which is how kernels installed in a
 //! virtualenv are found). They keep variables from one cell to the next.
 //!
+//! The Lean REPL (`leanprover-community/repl`), found as `$STET_LEAN_REPL`
+//! or `lean-repl` / `repl` on the `PATH`: it keeps definitions from one cell
+//! to the next, as a kernel keeps variables.
+//!
 //! And runners: ordinary programs on the `PATH` (`sh`, `node`, `duckdb`,
-//! `sqlite3`…) that are handed each cell on stdin and run it on its own.
+//! `sqlite3`, `lean`…) that are handed each cell on stdin and run it on its own.
 
 use jupyter_zmq_client::KernelspecDir;
 use std::path::{Path, PathBuf};
@@ -32,6 +36,10 @@ pub struct Spec {
 #[derive(Clone, Debug)]
 pub(crate) enum Backend {
     Jupyter(Box<KernelspecDir>),
+    /// The Lean REPL program, spoken to in JSON on its stdin and stdout.
+    Lean {
+        repl: PathBuf,
+    },
     /// A program and its arguments; the code goes to its stdin.
     Runner {
         argv: Vec<String>,
@@ -63,7 +71,7 @@ impl Spec {
     pub(crate) fn interrupts_by_message(&self) -> bool {
         match &self.backend {
             Backend::Jupyter(dir) => cfg!(not(unix)) || dir.kernelspec.interrupt_mode.as_deref() == Some("message"),
-            Backend::Runner { .. } => false,
+            Backend::Runner { .. } | Backend::Lean { .. } => false,
         }
     }
 
@@ -79,6 +87,7 @@ impl Spec {
             "sql" => &["duckdb", "sqlite"],
             "ruby" => &["rb"],
             "perl" => &["pl"],
+            "lean" => &["lean4"],
             _ => &[],
         };
         tags.extend(more.iter().map(|tag| tag.to_string()));
@@ -105,6 +114,13 @@ const RUNNERS: &[(&str, &str, &str, &[&str], Shape)] = &[
     ),
     ("ruby", "ruby", "Ruby", &["-"], Shape::Text),
     ("perl", "perl", "Perl", &["-"], Shape::Text),
+    (
+        "lean",
+        "lean",
+        "Lean 4 (runs each cell alone)",
+        &["--stdin"],
+        Shape::Text,
+    ),
     ("Rscript", "r", "R (runs each cell alone)", &["-"], Shape::Text),
 ];
 
@@ -129,6 +145,33 @@ fn runners(path: &std::ffi::OsStr) -> Vec<Spec> {
         .collect()
 }
 
+/// The names the Lean REPL goes by on the `PATH`. It builds as `repl`;
+/// `lean-repl` is the clearer name to install it under.
+const LEAN_REPLS: &[&str] = &["lean-repl", "repl"];
+
+/// The Lean REPL: `explicit` (the `STET_LEAN_REPL` variable) if it is a
+/// program, else the first of [`LEAN_REPLS`] on `path`.
+fn lean_repl(explicit: Option<&std::ffi::OsStr>, path: &std::ffi::OsStr) -> Option<Spec> {
+    let repl = match explicit {
+        Some(explicit) => executable(Path::new(explicit))?,
+        None => {
+            let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
+            LEAN_REPLS
+                .iter()
+                .find_map(|name| dirs.iter().find_map(|dir| executable(&dir.join(name))))?
+        }
+    };
+    // Named as the `lean` runner is, so that it takes the runner's place.
+    Some(Spec {
+        name: "lean".to_string(),
+        display_name: "Lean 4 (REPL)".to_string(),
+        language: "lean".to_string(),
+        path: repl.clone(),
+        keeps_state: true,
+        backend: Backend::Lean { repl },
+    })
+}
+
 fn executable(path: &Path) -> Option<PathBuf> {
     let candidates = if cfg!(windows) {
         vec![path.with_extension("exe"), path.with_extension("cmd")]
@@ -148,8 +191,8 @@ fn executable(path: &Path) -> Option<PathBuf> {
     })
 }
 
-/// Every installed kernel, then every runner. The first directory to name a
-/// kernel wins, as in Jupyter. This reads the disk and may run
+/// Every installed kernel, then the Lean REPL, then every runner. The first
+/// directory to name a kernel wins, as in Jupyter. This reads the disk and may run
 /// `jupyter --paths`, so call it off the UI thread.
 pub fn kernelspecs() -> Vec<Spec> {
     let mut specs: Vec<Spec> = Vec::new();
@@ -160,7 +203,14 @@ pub fn kernelspecs() -> Vec<Spec> {
             }
         }
     }
-    for runner in runners(&std::env::var_os("PATH").unwrap_or_default()) {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let explicit = std::env::var_os("STET_LEAN_REPL").filter(|value| !value.is_empty());
+    if let Some(lean) = lean_repl(explicit.as_deref(), &path)
+        && !specs.iter().any(|spec| spec.language == "lean")
+    {
+        specs.push(lean);
+    }
+    for runner in runners(&path) {
         if !specs.iter().any(|spec| spec.name == runner.name) {
             specs.push(runner);
         }
@@ -236,6 +286,30 @@ mod tests {
         assert_eq!(find(&specs, "sql").unwrap().name, "duckdb");
         assert_eq!(find(&specs, "python").unwrap().name, "python3-kernel");
         assert_eq!(find(&specs, "python3").unwrap().name, "python3");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_lean_repl_is_found_by_variable_or_on_the_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("stet-lean-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(lean_repl(None, dir.as_os_str()).is_none());
+        for program in ["repl", "lean"] {
+            std::fs::write(dir.join(program), "").unwrap();
+            std::fs::set_permissions(dir.join(program), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let found = lean_repl(None, dir.as_os_str()).unwrap();
+        assert_eq!(found.path, dir.join("repl"));
+        assert!(found.keeps_state);
+        assert!(lean_repl(Some(dir.join("missing").as_os_str()), dir.as_os_str()).is_none());
+
+        assert!(find(std::slice::from_ref(&found), "lean").unwrap().keeps_state);
+        assert!(find(&[found], "lean4").unwrap().keeps_state);
+        // Without the REPL, `lean` itself runs each cell alone.
+        let alone = runners(dir.as_os_str());
+        assert!(!find(&alone, "lean").unwrap().keeps_state);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

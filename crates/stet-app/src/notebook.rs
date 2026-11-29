@@ -114,7 +114,7 @@ impl Kernels {
         };
         let spec = spec.clone();
         let started = self.kernel_for(ed, doc, cwd, &spec);
-        let id = started.kernel.execute(&run.code);
+        let id = started.kernel.execute_cell(&run.code, run.uid);
         started.runs.insert(id, run.uid);
     }
 
@@ -447,6 +447,7 @@ fn apply(ed: &mut Editor, started: &mut Started, event: Event) {
                 ed.notebook_finished(doc, uid, status, count, took.map(|took| took.as_millis() as u64));
             }
         }
+        Event::Forgotten(cells) => ed.notebook_forgotten(doc, &cells),
         Event::Died(why) => {
             for (_, probe) in started.probes.drain() {
                 let _ = probe

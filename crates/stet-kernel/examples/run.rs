@@ -37,7 +37,7 @@ fn main() {
                 );
             }
             Event::Output(_, Output::Error { name, value, .. }) => println!("{name}: {value}"),
-            Event::Output(_, Output::Clear { .. }) | Event::Started(_) => {}
+            Event::Output(_, Output::Clear { .. }) | Event::Started(_) | Event::Forgotten(_) => {}
             Event::Finished {
                 run: id, status, count, ..
             } if Some(id) == run => {
