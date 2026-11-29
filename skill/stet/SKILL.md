@@ -191,6 +191,14 @@ fold only when asked, since it changes what they see.
   starts with `import` starts afresh. Interrupting restarts the REPL. Without
   the REPL, `lean --stdin` runs each cell alone. Errors come back as
   `error at LINE:COL`, with lines counted within the cell.
+- A `lean {.steps}` cell also shows each proof step by step, from Lean's
+  own info trees: every tactic, the goals it was given, and what it changed
+  (`−` hypotheses or goals taken away, `+` brought), `✓` where it closed a
+  goal, `⚠` at a `sorry`. In `stet ctl output` it is a display output of
+  type `application/vnd.stet.lean-proof+json` (`proofs[].steps[]` with
+  `tactic`, `line`, `depth`, `before`, `after`, `result`), with a
+  `text/plain` form. Suggest `.steps` when the user wants to understand or
+  debug a proof.
 - Runs are attributed: the output says "run by Claude" (`--author` changes
   it). Prefer `run N` over `run` when one cell answers the question; a full
   run can be slow and changes what the user sees.

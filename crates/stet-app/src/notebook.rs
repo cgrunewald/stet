@@ -114,7 +114,7 @@ impl Kernels {
         };
         let spec = spec.clone();
         let started = self.kernel_for(ed, doc, cwd, &spec);
-        let id = started.kernel.execute_cell(&run.code, run.uid);
+        let id = started.kernel.execute_cell(&run.code, run.uid, &run.classes);
         started.runs.insert(id, run.uid);
     }
 

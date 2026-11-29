@@ -71,30 +71,39 @@ fn errors(events: &[Event]) -> Vec<String> {
 #[test]
 fn the_repl_keeps_definitions_from_cell_to_cell() {
     let Some(kernel) = lean(true) else { return };
-    let first = events(&kernel, kernel.execute_cell("def f (n : Nat) := n * 2\n#eval f 21", 1));
+    let first = events(
+        &kernel,
+        kernel.execute_cell("def f (n : Nat) := n * 2\n#eval f 21", 1, &[]),
+    );
     assert_eq!(status(&first), Status::Ok);
     assert_eq!(stdout(&first), "42\n");
 
-    let second = events(&kernel, kernel.execute_cell("#eval f 5", 2));
+    let second = events(&kernel, kernel.execute_cell("#eval f 5", 2, &[]));
     assert_eq!(stdout(&second), "10\n");
 
     // The first cell, edited and run again: no "already declared".
-    let again = events(&kernel, kernel.execute_cell("def f (n : Nat) := n * 3\n#eval f 1", 1));
+    let again = events(
+        &kernel,
+        kernel.execute_cell("def f (n : Nat) := n * 3\n#eval f 1", 1, &[]),
+    );
     assert_eq!(status(&again), Status::Ok, "{again:?}");
     assert_eq!(stdout(&again), "3\n");
 
-    let broken = events(&kernel, kernel.execute_cell("example : 1 = 2 := by\n  simp", 3));
+    let broken = events(&kernel, kernel.execute_cell("example : 1 = 2 := by\n  simp", 3, &[]));
     assert_eq!(status(&broken), Status::Error);
     let said = errors(&broken);
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].starts_with("error at 1:"), "{said:?}");
 
-    let sorry = events(&kernel, kernel.execute_cell("theorem t : f 1 = 3 := by\n  sorry", 4));
+    let sorry = events(
+        &kernel,
+        kernel.execute_cell("theorem t : f 1 = 3 := by\n  sorry", 4, &[]),
+    );
     assert_eq!(status(&sorry), Status::Ok);
     assert!(stdout(&sorry).contains("goal at 2:3:\n⊢ f 1 = 3"), "{sorry:?}");
 
     // Cell 1 again: cells 3 and 4 hung on it (2 went with the first rerun), and are forgotten.
-    let rerun = kernel.execute_cell("def f (n : Nat) := n * 3", 1);
+    let rerun = kernel.execute_cell("def f (n : Nat) := n * 3", 1, &[]);
     let rerun = events(&kernel, rerun);
     assert!(rerun.contains(&Event::Forgotten(vec![3, 4])), "{rerun:?}");
 
@@ -138,7 +147,7 @@ fn the_lean_runner_runs_each_cell_alone() {
 #[test]
 fn an_interrupt_starts_a_fresh_repl() {
     let Some(kernel) = lean(true) else { return };
-    events(&kernel, kernel.execute_cell("def kept := 1", 7));
+    events(&kernel, kernel.execute_cell("def kept := 1", 7, &[]));
     let spin = kernel.execute("partial def spin (n : Nat) : Nat := spin (n + 1)\n#eval spin 0");
     let behind = kernel.execute("#eval 2");
     // Let it get going before stopping it.
@@ -153,5 +162,38 @@ fn an_interrupt_starts_a_fresh_repl() {
     assert!(matches!(kernel.next_event(WAIT), Some(Event::Ready { .. })));
     // The definitions went with the old REPL.
     assert_eq!(status(&events(&kernel, kernel.execute("#eval kept"))), Status::Error);
+    kernel.shutdown();
+}
+
+#[test]
+fn a_steps_cell_shows_its_proof_step_by_step() {
+    let Some(kernel) = lean(true) else { return };
+    let code = "theorem swap (p q : Prop) (h : p ∧ q) : q ∧ p := by\n  obtain ⟨hp, hq⟩ := h\n  exact ⟨hq, hp⟩";
+    let ran = events(&kernel, kernel.execute_cell(code, 1, &["steps".to_string()]));
+    assert_eq!(status(&ran), Status::Ok, "{ran:?}");
+    let proof = ran
+        .iter()
+        .find_map(|event| match event {
+            Event::Output(_, Output::Display(bundle)) => bundle.get(stet_kernel::PROOF).cloned(),
+            _ => None,
+        })
+        .expect("a proof output");
+    let proof = &proof["proofs"][0];
+    assert_eq!(proof["name"], "swap");
+    assert_eq!(proof["complete"], true);
+    let steps = proof["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0]["tactic"], "obtain ⟨hp, hq⟩ := h");
+    assert_eq!(steps[0]["before"][0], "p q : Prop\nh : p ∧ q\n⊢ q ∧ p");
+    assert_eq!(steps[0]["after"][0], "p q : Prop\nhp : p\nhq : q\n⊢ q ∧ p");
+    assert_eq!(steps[1]["after"], serde_json::json!([]));
+
+    // Without the flag: no steps.
+    let plain = events(&kernel, kernel.execute_cell(code, 2, &[]));
+    assert!(
+        !plain
+            .iter()
+            .any(|event| matches!(event, Event::Output(_, Output::Display(_))))
+    );
     kernel.shutdown();
 }

@@ -15,6 +15,9 @@
 //! re-elaborates everything below it. A cell that begins with `import`
 //! starts the chain afresh, since imports only go in an empty environment.
 //!
+//! A cell marked `.steps` also gets its proofs shown step by step: see
+//! [`crate::proof`].
+//!
 //! The REPL cannot be interrupted, so interrupting it kills it and starts a
 //! new one: every definition is gone, as after a restart.
 //!
@@ -23,7 +26,7 @@
 //! dependencies, Mathlib among them, can be imported. The REPL must be built
 //! for the project's Lean version.
 
-use crate::kernel::{Command, Emit, Event, RunId, Status, aborted};
+use crate::kernel::{Cell, Command, Emit, Event, RunId, Status, aborted};
 use crate::output::Output;
 use crate::spec::{Backend, Spec};
 use serde_json::{Value, json};
@@ -110,6 +113,23 @@ struct Run {
     code: String,
     quiet: bool,
     cell: Option<u64>,
+    /// Show the cell's proofs step by step.
+    steps: bool,
+}
+
+impl Run {
+    fn new(id: RunId, code: String, quiet: bool, cell: Option<Cell>) -> Run {
+        let steps = cell
+            .as_ref()
+            .is_some_and(|cell| cell.classes.iter().any(|class| class == "steps"));
+        Run {
+            id,
+            code,
+            quiet,
+            cell: cell.map(|cell| cell.key),
+            steps,
+        }
+    }
 }
 
 /// One run in the chain of environments.
@@ -337,7 +357,7 @@ impl Session {
             let run = match queue.pop_front() {
                 Some(run) => run,
                 None => match inbox.recv().await {
-                    Some(Command::Execute(id, code, quiet, cell)) => Run { id, code, quiet, cell },
+                    Some(Command::Execute(id, code, quiet, cell)) => Run::new(id, code, quiet, cell),
                     Some(Command::Interrupt) => continue,
                     Some(Command::Restart) => return Ended::Restart,
                     Some(Command::Shutdown) | None => return Ended::Shutdown,
@@ -365,6 +385,9 @@ impl Session {
         if let Some(env) = before {
             command["env"] = json!(env);
         }
+        if run.steps {
+            command["allTactics"] = json!(true);
+        }
         let began = std::time::Instant::now();
         emit.send(Event::Started(run.id));
         if let Err(why) = self.send(&command).await {
@@ -379,9 +402,16 @@ impl Session {
         };
         match self.wait(inbox, queue).await {
             Waited::Answer(answer) => {
-                let (outputs, failed) = outputs(&answer);
+                let (outputs, failed) = outputs(&answer, !run.steps);
                 for output in outputs {
                     emit.send(Event::Output(run.id, output));
+                }
+                if run.steps {
+                    match self.steps(&run.code, &answer, inbox, queue).await {
+                        Ok(Some(bundle)) => emit.send(Event::Output(run.id, Output::Display(bundle))),
+                        Ok(None) => {}
+                        Err(waited) => return self.cut_short(run.id, waited, finish(Status::Error, None), emit),
+                    }
                 }
                 let env = answer.get("env").and_then(Value::as_u64);
                 if let (false, Some(after)) = (run.quiet, env) {
@@ -402,22 +432,63 @@ impl Session {
                 }
                 None
             }
+            waited => self.cut_short(run.id, waited, finish(Status::Error, None), emit),
+        }
+    }
+
+    /// A run that ended without its answer: interrupted, or the session is over.
+    fn cut_short(&self, run: RunId, waited: Waited, interrupted: Event, emit: &Emit) -> Option<Ended> {
+        match waited {
             Waited::Interrupted => {
                 emit.send(Event::Output(
-                    run.id,
+                    run,
                     failure(
                         "KeyboardInterrupt",
                         "interrupted: the Lean REPL was restarted, so run the cells above again",
                     ),
                 ));
-                emit.send(finish(Status::Error, None));
+                emit.send(interrupted);
                 Some(Ended::Restart)
             }
             Waited::Ended(ended) => {
-                emit.send(aborted(run.id));
+                emit.send(aborted(run));
                 Some(ended)
             }
+            Waited::Answer(_) => None,
         }
+    }
+
+    /// The cell's proofs step by step: each tactic Lean listed, run again on
+    /// the proof state it ran in to see the goals it left.
+    async fn steps(
+        &mut self,
+        code: &str,
+        answer: &Value,
+        inbox: &mut UnboundedReceiver<Command>,
+        queue: &mut VecDeque<Run>,
+    ) -> Result<Option<crate::output::Bundle>, Waited> {
+        let tactics: &[Value] = answer
+            .get("tactics")
+            .and_then(Value::as_array)
+            .map_or(&[], Vec::as_slice);
+        let mut replays = Vec::with_capacity(tactics.len());
+        for tactic in tactics {
+            let (Some(text), Some(state)) = (
+                tactic.get("tactic").and_then(Value::as_str),
+                tactic.get("proofState").and_then(Value::as_u64),
+            ) else {
+                replays.push(None);
+                continue;
+            };
+            if let Err(why) = self.send(&json!({ "tactic": text, "proofState": state })).await {
+                return Err(Waited::Ended(Ended::Died(why)));
+            }
+            match self.wait(inbox, queue).await {
+                Waited::Answer(replay) => replays.push(Some(replay)),
+                waited => return Err(waited),
+            }
+        }
+        Ok(crate::proof::bundle(code, tactics, &replays))
     }
 
     /// Wait for the answer to the command in flight, queueing runs asked
@@ -434,7 +505,7 @@ impl Session {
                     }
                 },
                 command = inbox.recv() => match command {
-                    Some(Command::Execute(id, code, quiet, cell)) => queue.push_back(Run { id, code, quiet, cell }),
+                    Some(Command::Execute(id, code, quiet, cell)) => queue.push_back(Run::new(id, code, quiet, cell)),
                     Some(Command::Interrupt) => return Waited::Interrupted,
                     Some(Command::Restart) => return Waited::Ended(Ended::Restart),
                     Some(Command::Shutdown) | None => return Waited::Ended(Ended::Shutdown),
@@ -478,8 +549,10 @@ fn lake() -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// What an answer shows, and whether Lean reported an error.
-fn outputs(answer: &Value) -> (Vec<Output>, bool) {
+/// What an answer shows, and whether Lean reported an error. `sorries`
+/// adds the goal left at each `sorry`; a cell shown step by step has them
+/// in its steps.
+fn outputs(answer: &Value, sorries: bool) -> (Vec<Output>, bool) {
     let mut outputs = Vec::new();
     let mut failed = false;
     // The REPL could not take the command at all (an unknown environment).
@@ -505,7 +578,8 @@ fn outputs(answer: &Value) -> (Vec<Output>, bool) {
             }),
         }
     }
-    for sorry in answer.get("sorries").and_then(Value::as_array).into_iter().flatten() {
+    let sorries = answer.get("sorries").and_then(Value::as_array).filter(|_| sorries);
+    for sorry in sorries.into_iter().flatten() {
         let goal = sorry.get("goal").and_then(Value::as_str).unwrap_or_default();
         let at = position(sorry.get("pos"));
         outputs.push(Output::Stream {
@@ -594,7 +668,8 @@ mod tests {
             "sorries": [{"proofState": 0, "pos": {"line": 4, "column": 2}, "goal": "⊢ f 1 = 2"}],
             "env": 3,
         });
-        let (outputs, failed) = outputs(&answer);
+        assert_eq!(outputs(&answer, false).0.len(), 3, "no goal at the sorry");
+        let (outputs, failed) = outputs(&answer, true);
         assert!(failed);
         assert_eq!(
             outputs,
@@ -621,7 +696,7 @@ mod tests {
     }
 
     fn outputs_of(answer: Value) -> (Vec<Output>, bool) {
-        outputs(&answer)
+        outputs(&answer, true)
     }
 
     #[test]

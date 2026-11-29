@@ -24,9 +24,11 @@
 mod kernel;
 mod lean;
 mod output;
+mod proof;
 mod runner;
 mod spec;
 
 pub use kernel::{Event, Kernel, RunId, Status};
 pub use output::{Bundle, Output, TABLE, table};
+pub use proof::{PROOF, changes as proof_changes, heading as proof_heading, tactic_line};
 pub use spec::{Spec, find, kernelspecs};
