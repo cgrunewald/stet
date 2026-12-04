@@ -29,7 +29,7 @@ static SINK: OnceLock<Box<dyn Fn(AppEvent) + Send + Sync>> = OnceLock::new();
 extern "C" fn open_urls(_this: &AnyObject, _cmd: Sel, _application: &AnyObject, urls: &NSArray<NSURL>) {
     let files: Vec<PathBuf> = urls
         .iter()
-        .filter_map(|url| unsafe { url.path() })
+        .filter_map(|url| url.path())
         .map(|path| PathBuf::from(path.to_string()))
         .collect();
     if let (Some(sink), false) = (SINK.get(), files.is_empty()) {
@@ -52,32 +52,22 @@ extern "C" fn should_terminate(_this: &AnyObject, _cmd: Sel, _sender: &AnyObject
 /// Teaches the application delegate to open files and to ask before
 /// quitting. Call after the event loop exists.
 pub fn install(sink: impl Fn(AppEvent) + Send + Sync + 'static) {
-    let Some(class) = AnyClass::get("WinitApplicationDelegate") else {
+    let Some(class) = AnyClass::get(c"WinitApplicationDelegate") else {
         return;
     };
     if SINK.set(Box::new(sink)).is_err() {
         return;
     }
-    let class = class as *const AnyClass as *mut objc2::ffi::objc_class;
+    let class = class as *const AnyClass as *mut AnyClass;
     // SAFETY: each function matches the signature its type encoding states
     // (`v@:@@` and `Q@:@`), and the class exists for the life of the process.
     unsafe {
-        let open: unsafe extern "C" fn() =
+        let open: objc2::runtime::Imp =
             std::mem::transmute(open_urls as extern "C" fn(&AnyObject, Sel, &AnyObject, &NSArray<NSURL>));
-        objc2::ffi::class_addMethod(
-            class,
-            sel!(application:openURLs:).as_ptr(),
-            Some(open),
-            c"v@:@@".as_ptr(),
-        );
-        let quit: unsafe extern "C" fn() =
+        objc2::ffi::class_addMethod(class, sel!(application:openURLs:), open, c"v@:@@".as_ptr());
+        let quit: objc2::runtime::Imp =
             std::mem::transmute(should_terminate as extern "C" fn(&AnyObject, Sel, &AnyObject) -> usize);
-        objc2::ffi::class_addMethod(
-            class,
-            sel!(applicationShouldTerminate:).as_ptr(),
-            Some(quit),
-            c"Q@:@".as_ptr(),
-        );
+        objc2::ffi::class_addMethod(class, sel!(applicationShouldTerminate:), quit, c"Q@:@".as_ptr());
     }
 }
 

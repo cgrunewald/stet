@@ -99,11 +99,11 @@ fn parse(xml: &[u8]) -> Result<Node, String> {
     let mut reader = quick_xml::Reader::from_str(xml);
     let mut stack = vec![Node::default()];
     let element = |start: &quick_xml::events::BytesStart| -> Result<Node, String> {
-        let name = String::from_utf8_lossy(start.name().as_ref()).into_owned();
+        let name = start.name().as_ref().to_string();
         let mut attrs = Vec::new();
         for attr in start.attributes().with_checks(false) {
             let attr = attr.map_err(|err| err.to_string())?;
-            let key = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
+            let key = attr.key.as_ref().to_string();
             let value = attr
                 .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                 .map_err(|err| err.to_string())?;
@@ -133,13 +133,13 @@ fn parse(xml: &[u8]) -> Result<Node, String> {
                 let node = stack.pop().expect("open element");
                 stack.last_mut().expect("root").kids.push(Kid::Node(node));
             }
-            Event::Text(text) => push_text(&mut stack, &text.decode().map_err(|err| err.to_string())?),
-            Event::CData(data) => push_text(&mut stack, &data.decode().map_err(|err| err.to_string())?),
+            Event::Text(text) => push_text(&mut stack, text.as_ref()),
+            Event::CData(data) => push_text(&mut stack, data.as_ref()),
             Event::GeneralRef(entity) => {
-                let name = entity.decode().map_err(|err| err.to_string())?;
+                let name = entity.as_ref();
                 let resolved = match entity.resolve_char_ref().map_err(|err| err.to_string())? {
                     Some(c) => c.to_string(),
-                    None => quick_xml::escape::resolve_predefined_entity(&name)
+                    None => quick_xml::escape::resolve_predefined_entity(name)
                         .unwrap_or_default()
                         .to_string(),
                 };
