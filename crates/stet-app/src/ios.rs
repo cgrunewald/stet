@@ -3,11 +3,12 @@
 //! on-screen keyboard's place, and the keys of a real keyboard that the
 //! windowing library does not pass on.
 
-use objc2::declare::ClassBuilder;
 use objc2::rc::Retained;
+use objc2::runtime::ClassBuilder;
 use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject, Sel};
-use objc2::{ClassType, class, msg_send, msg_send_id, sel};
-use objc2_foundation::{CGRect, NSArray, NSData, NSString, NSURL};
+use objc2::{ClassType, class, msg_send, sel};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_foundation::{NSArray, NSData, NSString, NSURL};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use stet_core::{Clip, Clipboard, Key, KeyEvent, Mods};
@@ -128,9 +129,9 @@ unsafe fn open_contexts(contexts: *mut AnyObject) {
     let mut files = Vec::new();
     // SAFETY: each context's `URL` is a live NSURL; see `handed_over`.
     unsafe {
-        let all: Retained<NSArray<AnyObject>> = msg_send_id![contexts, allObjects];
+        let all: Retained<NSArray<AnyObject>> = msg_send![contexts, allObjects];
         for context in all.iter() {
-            let url: *mut NSURL = msg_send![context, URL];
+            let url: *mut NSURL = msg_send![&*context, URL];
             let Some(url) = url.as_ref() else { continue };
             let _: bool = msg_send![url, startAccessingSecurityScopedResource];
             if let Some(path) = url.path() {
@@ -178,10 +179,10 @@ extern "C" fn scene_opened(_this: &AnyObject, _cmd: Sel, _scene: *mut AnyObject,
 /// The class Info.plist names as the scene delegate. Registered before
 /// `UIApplicationMain`, which asks for it while connecting the first scene.
 pub fn register_scene_delegate() {
-    let Some(mut builder) = ClassBuilder::new("StetSceneDelegate", class!(UIResponder)) else {
+    let Some(mut builder) = ClassBuilder::new(c"StetSceneDelegate", class!(UIResponder)) else {
         return;
     };
-    if let Some(protocol) = objc2::runtime::AnyProtocol::get("UIWindowSceneDelegate") {
+    if let Some(protocol) = objc2::runtime::AnyProtocol::get(c"UIWindowSceneDelegate") {
         builder.add_protocol(protocol);
     }
     // SAFETY: each function has the signature its selector is sent with.
@@ -207,8 +208,7 @@ fn string(text: &str) -> Retained<NSString> {
 
 fn file_url(path: &std::path::Path) -> Option<Retained<NSURL>> {
     let path = string(path.to_str()?);
-    // SAFETY: a class method taking a live string, returning a new URL.
-    Some(unsafe { NSURL::fileURLWithPath(&path) })
+    Some(NSURL::fileURLWithPath(&path))
 }
 
 extern "C" fn handed_over(
@@ -222,8 +222,7 @@ extern "C" fn handed_over(
     // only readable while this is held; it is held for as long as stet runs.
     // SAFETY: `url` is a live NSURL; the method takes no arguments and returns a BOOL.
     let _: bool = unsafe { msg_send![url, startAccessingSecurityScopedResource] };
-    // SAFETY: `path` is a plain accessor on a live NSURL.
-    match unsafe { url.path() } {
+    match url.path() {
         Some(path) => {
             send(AppEvent::Open(vec![PathBuf::from(path.to_string())]));
             Bool::YES
@@ -260,7 +259,7 @@ fn translate(key: &AnyObject) -> Option<KeyEvent> {
     let (code, flags, characters) = unsafe {
         let code: isize = msg_send![key, keyCode];
         let flags: isize = msg_send![key, modifierFlags];
-        let characters: Retained<NSString> = msg_send_id![key, charactersIgnoringModifiers];
+        let characters: Retained<NSString> = msg_send![key, charactersIgnoringModifiers];
         (code, flags, characters.to_string())
     };
     let mods = Mods {
@@ -302,7 +301,7 @@ fn translate_any(key: &AnyObject) -> Option<KeyEvent> {
     let (code, flags, characters) = unsafe {
         let code: isize = msg_send![key, keyCode];
         let flags: isize = msg_send![key, modifierFlags];
-        let characters: Retained<NSString> = msg_send_id![key, characters];
+        let characters: Retained<NSString> = msg_send![key, characters];
         (code, flags, characters.to_string())
     };
     let key = match code {
@@ -331,9 +330,9 @@ fn take(presses: &AnyObject, translate: fn(&AnyObject) -> Option<KeyEvent>) -> b
     // SAFETY: `presses` is the NSSet of UIPress the system passes; a press's
     // `key` is nil for anything that is not a keyboard, which is skipped.
     unsafe {
-        let all: Retained<NSArray<AnyObject>> = msg_send_id![presses, allObjects];
+        let all: Retained<NSArray<AnyObject>> = msg_send![presses, allObjects];
         for press in all.iter() {
-            let key: *mut AnyObject = msg_send![press, key];
+            let key: *mut AnyObject = msg_send![&*press, key];
             if let Some(event) = key.as_ref().and_then(translate) {
                 send(AppEvent::Key(Some(event)));
                 taken = true;
@@ -397,7 +396,7 @@ pub fn install(sink: impl Fn(AppEvent) + Send + Sync + 'static) {
     }
     // The windowing library leaves the application without a delegate; this
     // one takes the documents other apps hand over and watches the keyboard.
-    let Some(mut builder) = ClassBuilder::new("StetAppDelegate", NSObject::class()) else {
+    let Some(mut builder) = ClassBuilder::new(c"StetAppDelegate", NSObject::class()) else {
         return;
     };
     // SAFETY: each function has the signature its selector is sent with.
@@ -443,23 +442,23 @@ pub fn install(sink: impl Fn(AppEvent) + Send + Sync + 'static) {
     // it, and its window, the rest of a real keyboard: Escape, the arrows,
     // ⌘ and Control, and every key while nothing is being typed.
     type Presses = extern "C" fn(&AnyObject, Sel, &AnyObject, *mut AnyObject);
-    let methods: [(&str, Presses, Presses); 2] = [
-        ("WinitUIView", view_presses_began, view_presses_ended),
-        ("WinitUIWindow", window_presses_began, window_presses_ended),
+    let methods: [(&std::ffi::CStr, Presses, Presses); 2] = [
+        (c"WinitUIView", view_presses_began, view_presses_ended),
+        (c"WinitUIWindow", window_presses_began, window_presses_ended),
     ];
-    if let Some(class) = AnyClass::get("WinitUIView") {
-        let class = class as *const AnyClass as *mut objc2::ffi::objc_class;
+    if let Some(class) = AnyClass::get(c"WinitUIView") {
+        let class = class as *const AnyClass as *mut AnyClass;
         // SAFETY: `accessory` matches the encoding given (`@@:`); the class
         // lives for the life of the process.
         unsafe {
-            let method: unsafe extern "C" fn() =
+            let method: objc2::runtime::Imp =
                 std::mem::transmute(accessory as extern "C" fn(&AnyObject, Sel) -> *mut AnyObject);
-            objc2::ffi::class_addMethod(class, sel!(inputAccessoryView).as_ptr(), Some(method), c"@@:".as_ptr());
+            objc2::ffi::class_addMethod(class, sel!(inputAccessoryView), method, c"@@:".as_ptr());
         }
     }
     for (name, began, ended) in methods {
         let Some(class) = AnyClass::get(name) else { continue };
-        let class = class as *const AnyClass as *mut objc2::ffi::objc_class;
+        let class = class as *const AnyClass as *mut AnyClass;
         // SAFETY: each function matches the encoding given (`v@:@@`), and
         // the class exists for the life of the process.
         unsafe {
@@ -468,8 +467,8 @@ pub fn install(sink: impl Fn(AppEvent) + Send + Sync + 'static) {
                 (sel!(pressesEnded:withEvent:), ended),
                 (sel!(pressesCancelled:withEvent:), ended),
             ] {
-                let method: unsafe extern "C" fn() = std::mem::transmute(method);
-                objc2::ffi::class_addMethod(class, selector.as_ptr(), Some(method), c"v@:@@".as_ptr());
+                let method: objc2::runtime::Imp = std::mem::transmute(method);
+                objc2::ffi::class_addMethod(class, selector, method, c"v@:@@".as_ptr());
             }
         }
     }
@@ -520,7 +519,7 @@ pub fn open_url(target: &str) -> Result<(), String> {
         let url: Option<Retained<NSURL>> = NSURL::URLWithString(&string(target));
         let url = url.ok_or("not a link")?;
         let app: *mut AnyObject = msg_send![class!(UIApplication), sharedApplication];
-        let options: Retained<AnyObject> = msg_send_id![class!(NSDictionary), dictionary];
+        let options: Retained<AnyObject> = msg_send![class!(NSDictionary), dictionary];
         let _: () = msg_send![
             app,
             openURL: &*url,
@@ -690,7 +689,7 @@ unsafe fn remember(url: &NSURL) {
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            let _ = std::fs::write(&path, data.bytes());
+            let _ = std::fs::write(&path, data.to_vec());
         }
     }
 }
@@ -808,7 +807,7 @@ pub fn choose_folder() {
         if folder.is_null() {
             return;
         }
-        let types: Retained<AnyObject> = msg_send_id![class!(NSArray), arrayWithObject: folder];
+        let types: Retained<AnyObject> = msg_send![class!(NSArray), arrayWithObject: folder];
         let picker: *mut AnyObject = msg_send![class!(UIDocumentPickerViewController), alloc];
         let picker: *mut AnyObject = msg_send![picker, initForOpeningContentTypes: &*types];
         if picker.is_null() {
@@ -901,12 +900,7 @@ extern "C" fn accessory(_this: &AnyObject, _cmd: Sel) -> *mut AnyObject {
     }
     const HEIGHT: f64 = 44.0;
     const BUTTON: f64 = 44.0;
-    let rect = |x: f64, width: f64| {
-        CGRect::new(
-            objc2_foundation::CGPoint::new(x, 0.0),
-            objc2_foundation::CGSize::new(width, HEIGHT),
-        )
-    };
+    let rect = |x: f64, width: f64| CGRect::new(CGPoint::new(x, 0.0), CGSize::new(width, HEIGHT));
     // SAFETY: UIKit views made, laid out and kept on the main thread, where
     // the system asks for the accessory view. Kept for the life of the app.
     unsafe {
@@ -931,7 +925,7 @@ extern "C" fn accessory(_this: &AnyObject, _cmd: Sel) -> *mut AnyObject {
             );
             let _: () = msg_send![scroll, addSubview: button];
         }
-        let content = objc2_foundation::CGSize::new(8.0 + TOOLBAR.len() as f64 * BUTTON, HEIGHT);
+        let content = CGSize::new(8.0 + TOOLBAR.len() as f64 * BUTTON, HEIGHT);
         let _: () = msg_send![scroll, setContentSize: content];
         let _: () = msg_send![bar, addSubview: scroll];
         let dismiss = symbol_button(
@@ -987,7 +981,7 @@ impl Pasteboard {
 impl Clipboard for Pasteboard {
     fn get(&mut self) -> Option<String> {
         // SAFETY: `string` is nil when the pasteboard holds no text.
-        let text: Option<Retained<NSString>> = unsafe { msg_send_id![Self::general(), string] };
+        let text: Option<Retained<NSString>> = unsafe { msg_send![Self::general(), string] };
         text.map(|text| text.to_string())
     }
 
@@ -1000,10 +994,10 @@ impl Clipboard for Pasteboard {
         // SAFETY: nil when the pasteboard holds no HTML; the bytes are
         // copied out before the data object is released.
         let html: Option<Retained<NSData>> =
-            unsafe { msg_send_id![Self::general(), dataForPasteboardType: &*string("public.html")] };
+            unsafe { msg_send![Self::general(), dataForPasteboardType: &*string("public.html")] };
         Clip {
             text: self.get(),
-            html: html.and_then(|data| String::from_utf8(data.bytes().to_vec()).ok()),
+            html: html.and_then(|data| String::from_utf8(data.to_vec()).ok()),
             files: Vec::new(),
         }
     }
@@ -1017,19 +1011,19 @@ impl Clipboard for Pasteboard {
                 return None;
             }
             let png = UIImagePNGRepresentation(image);
-            png.as_ref().map(|data| data.bytes().to_vec())
+            png.as_ref().map(|data| data.to_vec())
         }
     }
 
     fn set_rich(&mut self, text: &str, html: &str) {
-        let keys = NSArray::from_vec(vec![string("public.utf8-plain-text"), string("public.html")]);
-        let values = NSArray::from_vec(vec![string(text), string(html)]);
+        let keys = NSArray::from_retained_slice(&[string("public.utf8-plain-text"), string("public.html")]);
+        let values = NSArray::from_retained_slice(&[string(text), string(html)]);
         // SAFETY: one pasteboard item offering the same text two ways,
         // built from live arrays of equal length.
         unsafe {
             let item: Retained<AnyObject> =
-                msg_send_id![class!(NSDictionary), dictionaryWithObjects: &*values, forKeys: &*keys];
-            let items: Retained<AnyObject> = msg_send_id![class!(NSArray), arrayWithObject: &*item];
+                msg_send![class!(NSDictionary), dictionaryWithObjects: &*values, forKeys: &*keys];
+            let items: Retained<AnyObject> = msg_send![class!(NSArray), arrayWithObject: &*item];
             let _: () = msg_send![Self::general(), setItems: &*items];
         }
     }
