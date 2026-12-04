@@ -1092,6 +1092,7 @@ impl Running {
             Some(Target::Note(index)) => editor.open_note(index),
             Some(Target::DataRef(index)) => session.view.toggle_preview(index),
             Some(Target::Fold(at)) => editor.fold(&(at + 1).to_string(), Fold::Toggle),
+            Some(Target::ProofFold(fold)) => session.view.toggle_proof(fold),
             Some(Target::Divider) => self.splitting = true,
             Some(Target::Sheet) => {}
             Some(Target::SheetScrim) => editor.close_sheet(),

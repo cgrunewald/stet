@@ -109,6 +109,8 @@ pub struct CellRun {
     pub lang: String,
     /// The `kernel=` attribute, if the cell names one.
     pub kernel: Option<String>,
+    /// The `.class` flags on its fence, without the dots: `steps`.
+    pub classes: Vec<String>,
     pub code: String,
 }
 
@@ -385,6 +387,7 @@ impl Editor {
                 uid,
                 lang: cell.info.lang.clone(),
                 kernel: cell.info.attr("kernel").map(str::to_string),
+                classes: cell.info.classes.clone(),
                 code: cell.code.clone(),
             });
         }
@@ -481,6 +484,15 @@ impl Editor {
     }
 
     // ----- reports from the shell ---------------------------------------
+
+    /// What these slots' runs defined is gone from the kernel: they show
+    /// as stale until they run again.
+    pub fn notebook_forgotten(&mut self, doc: u64, uids: &[u64]) {
+        if let Some(book) = self.books.get_mut(&doc) {
+            book.notebook.forgotten(uids);
+            book.matches = book.notebook.matching(&book.cells);
+        }
+    }
 
     pub fn notebook_started(&mut self, doc: u64, uid: u64) {
         if let Some(book) = self.books.get_mut(&doc) {

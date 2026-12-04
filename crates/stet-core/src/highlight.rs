@@ -95,6 +95,7 @@ fn alias(lang: &str) -> &str {
         "viml" => "vim",
         "objective-c" | "objc" => "m",
         "c#" | "csharp" => "cs",
+        "lean4" => "lean",
         other => other,
     }
 }
@@ -288,6 +289,16 @@ mod tests {
             "haskell",
         ] {
             assert!(Highlighter::default().block(lang, &["x = 1"]).is_some(), "{lang}");
+        }
+        for lang in ["lean", "lean4"] {
+            let lean = kinds(lang, "theorem t : 1 + 1 = 2 := by\n  rfl -- done");
+            assert!(
+                lean[0]
+                    .iter()
+                    .any(|(text, kind)| text.contains("theorem") && *kind == syntax::KEYWORD),
+                "{lean:?}"
+            );
+            assert!(lean[1].iter().any(|(_, kind)| *kind == syntax::COMMENT), "{lean:?}");
         }
         assert!(Highlighter::default().block("no-such-language", &["x"]).is_none());
         assert!(language_count() > 150);
