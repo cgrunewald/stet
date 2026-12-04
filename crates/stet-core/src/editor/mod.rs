@@ -2,7 +2,9 @@
 //! shell feeds it `KeyEvent`s, text and mouse positions, then drains `Effect`s
 //! for the things only a shell can do (layout-aware motion, dialogs, quitting).
 
+mod cells;
 mod command;
+mod complete;
 mod links;
 mod margin;
 mod menu;
@@ -22,13 +24,15 @@ mod vim;
 #[cfg(test)]
 mod tests;
 
-pub use links::{Backlink, Link, link_in, rewrite_destinations};
+pub use cells::{Book, CellRun, Fold, KernelState, Which};
+pub use complete::{COMMANDS, Candidate, Completion, EXPORT_FORMATS, Spec, Values, spec_for};
+pub use links::{Backlink, Link, link_in, percent_decode, rewrite_destinations};
 pub use margin::margin_path;
 pub use menu::{ContextMenu, MenuAt, MenuItem};
 pub use motion::Matcher;
 pub use outline::{OutlinePanel, OutlineRow};
 pub use palette::{Act, Item, Palette, PaletteKind};
-pub use paste::{Clip, is_picture, is_video};
+pub use paste::{Clip, NEW_DOC, docs_html, is_picture, is_video};
 pub use pins::Pin;
 pub use remote::{Applied, RemoteEdit, Session, Snapshot, Target};
 pub use sheet::{Button, Field, Row, Sheet};
@@ -146,17 +150,42 @@ pub enum Effect {
     EditImage,
     /// Offer to publish the document.
     Publish,
+    /// Write the document as `format` (one of [`EXPORT_FORMATS`]), to `out`
+    /// or beside it.
+    Export {
+        format: String,
+        out: Option<PathBuf>,
+    },
+    /// Offer to sign in to YouTube, where a published document's videos go.
+    YouTube,
     /// A sheet's button was pressed.
     Sheet {
         sheet: &'static str,
         button: &'static str,
     },
     OpenDialog,
+    /// Choose the folder the file browser shows, and new documents go in.
+    ChooseFolder,
     SaveAsDialog,
     ThemeChanged,
     /// Font size step; 0 resets.
     Zoom(i32),
     ToggleFullscreen,
+    /// Run these cells of document `doc`, in order, from `cwd` (the
+    /// document's folder, if it has one).
+    Run {
+        doc: u64,
+        cwd: Option<PathBuf>,
+        runs: Vec<CellRun>,
+    },
+    /// Stop the runs of document `doc`.
+    Interrupt {
+        doc: u64,
+    },
+    /// Start the kernels of document `doc` afresh.
+    RestartKernels {
+        doc: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,6 +246,8 @@ pub struct Editor {
     pub theme: Theme,
     pub message: Option<Message>,
     pub cmdline: Option<CmdLine>,
+    /// The list Tab opened under the `:` line.
+    completion: Option<complete::Completion>,
     /// Edits are recorded as suggestion markup instead of applied.
     pub suggesting: bool,
     pub primary: Primary,
@@ -292,6 +323,10 @@ pub struct Editor {
     /// The panel's rows, and the `(document, revision)` they were built at.
     outline_rows: Vec<OutlineRow>,
     outline_rows_key: Option<(u64, u64)>,
+    /// Notebook state of each document, by document id.
+    books: HashMap<u64, Book>,
+    /// Fence tags the shell can run; `None` until it knows.
+    runnable_tags: Option<Vec<String>>,
 }
 
 impl Editor {
@@ -311,8 +346,9 @@ impl Editor {
             theme,
             message: None,
             cmdline: None,
+            completion: None,
             suggesting: false,
-            primary: if cfg!(target_os = "macos") {
+            primary: if cfg!(target_vendor = "apple") {
                 Primary::Super
             } else {
                 Primary::Ctrl
@@ -364,6 +400,8 @@ impl Editor {
             outline_panel: OutlinePanel::default(),
             outline_rows: Vec::new(),
             outline_rows_key: None,
+            books: HashMap::new(),
+            runnable_tags: None,
             config,
         }
     }
@@ -388,6 +426,10 @@ impl Editor {
             self.code_cache.borrow_mut().1.clear();
         }
         self.refresh_outline_rows();
+        self.refresh_book();
+        if !self.in_margin() {
+            self.reveal_cursor();
+        }
     }
 
     pub fn doc(&self) -> &Doc {
@@ -587,6 +629,13 @@ impl Editor {
         let (lines, bytes) = (self.buf.line_count(), contents.len());
         self.info(format!("\"{}\" {lines}L, {bytes}B written", self.file_name()));
         Ok(())
+    }
+
+    /// True if the file was written by something else since it was read or
+    /// saved here, so a plain save would refuse.
+    pub fn changed_on_disk(&self) -> bool {
+        let Some(path) = &self.path else { return false };
+        self.disk_mtime.is_some() && self.disk_mtime != mtime(path)
     }
 
     /// Picks up external changes; call when the window regains focus.
@@ -861,6 +910,10 @@ impl Editor {
         // A sheet takes every key until it is put away.
         if self.sheet.is_some() {
             return self.sheet_key(event);
+        }
+        let free = self.context_menu.is_none() && self.palette.is_none() && !self.sidebar.focused;
+        if free && self.notebook_key(&event) {
+            return self.after_input();
         }
         let shortcut = self.shortcut(&event);
         if self.context_menu.is_some() {
@@ -1466,6 +1519,92 @@ impl Editor {
             }
         }
         self.anchor = None;
+    }
+
+    /// Makes the cursor line a heading, a list item, a task or a quote, or
+    /// stops it being one: what a formatting button above a phone's keyboard
+    /// does to the line it is on. Headings go a level deeper each time, and
+    /// back to plain text after the third.
+    pub(crate) fn format_line(&mut self, kind: &str) {
+        let line = self.buf.line_of(self.cursor);
+        let text = self.buf.line_text(line);
+        let chars: Vec<char> = text.chars().collect();
+        let indent = chars.iter().take_while(|c| **c == ' ' || **c == '\t').count();
+        // What is there now, after the indent: its length in chars.
+        let hashes = chars[indent..].iter().take_while(|c| **c == '#').count();
+        let heading = (1..=6).contains(&hashes) && chars.get(indent + hashes) == Some(&' ');
+        let prefix = list_prefix(&text);
+        let quoted = chars.get(indent) == Some(&'>');
+        let (old_len, new): (usize, String) = match kind {
+            "heading" => {
+                let level = if heading { hashes } else { 0 };
+                let new = if level >= 3 {
+                    String::new()
+                } else {
+                    format!("{} ", "#".repeat(level + 1))
+                };
+                (if heading { hashes + 1 } else { 0 }, new)
+            }
+            "quote" if quoted => {
+                let mut at = indent + 1;
+                if chars.get(at) == Some(&' ') {
+                    at += 1;
+                }
+                (at - indent, String::new())
+            }
+            "quote" => (0, "> ".to_string()),
+            "bullet" | "numbered" | "checklist" => {
+                // The list marker alone, after any quote markers.
+                let mut marker_at = indent;
+                while chars.get(marker_at) == Some(&'>') {
+                    marker_at += 1;
+                    if chars.get(marker_at) == Some(&' ') {
+                        marker_at += 1;
+                    }
+                }
+                let len = match &prefix {
+                    Some(prefix) if prefix.is_list => prefix.len - marker_at,
+                    _ => 0,
+                };
+                let marker: String = chars[marker_at..marker_at + len].iter().collect();
+                let task = prefix.as_ref().is_some_and(|prefix| prefix.task.is_some());
+                let numbered = marker.starts_with(|c: char| c.is_ascii_digit());
+                let same = len > 0
+                    && match kind {
+                        "checklist" => task,
+                        "numbered" => numbered && !task,
+                        _ => !numbered && !task,
+                    };
+                let new = match kind {
+                    _ if same => String::new(),
+                    "checklist" => "- [ ] ".to_string(),
+                    "numbered" => "1. ".to_string(),
+                    _ => "- ".to_string(),
+                };
+                return self.replace_line_prefix(line, marker_at, len, &new);
+            }
+            _ => return self.error(format!("no line format `{kind}`")),
+        };
+        self.replace_line_prefix(line, indent, old_len, &new);
+    }
+
+    /// Replaces `len` chars at column `at` of `line` with `new`, keeping the
+    /// cursor on the text it was on.
+    fn replace_line_prefix(&mut self, line: usize, at: usize, len: usize, new: &str) {
+        let start = self.buf.line_start(line) + at;
+        let cursor = self.cursor;
+        self.anchor = None;
+        let pos = self.edit(start..start + len, new);
+        self.cursor = if self.suggesting {
+            pos.end
+        } else if cursor >= start + len {
+            cursor + new.chars().count() - len
+        } else {
+            start + new.chars().count()
+        };
+        if !self.vim_enabled() {
+            self.close_group();
+        }
     }
 
     /// Toggles the task checkbox on the cursor line.

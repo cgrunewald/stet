@@ -10,8 +10,11 @@ use stet_core::{Editor, Effect, Key, KeyEvent};
 pub struct Session {
     pub editor: Editor,
     pub view: View,
+    pub kernels: crate::notebook::Kernels,
     #[cfg(feature = "substack")]
     pub publish: crate::publish::Publisher,
+    #[cfg(feature = "youtube")]
+    pub youtube: crate::youtube::Connector,
 }
 
 impl Session {
@@ -136,13 +139,30 @@ impl Session {
                 }
                 #[cfg(not(feature = "substack"))]
                 Effect::Publish => self.say(Err("this build of stet cannot publish".to_string())),
+                #[cfg(feature = "youtube")]
+                Effect::YouTube => self.youtube.open(&mut self.editor),
+                #[cfg(feature = "youtube")]
+                Effect::Sheet { sheet, button } if sheet == crate::youtube::SHEET => {
+                    self.youtube.act(&mut self.editor, button)
+                }
+                #[cfg(not(feature = "youtube"))]
+                Effect::YouTube => self.say(Err("this build of stet cannot upload to YouTube".to_string())),
                 Effect::Zoom(step) => {
                     self.view.set_zoom(step);
                     rest.push(Effect::Zoom(step));
                 }
+                Effect::Export { format, out } => {
+                    let done = crate::convert::in_window(&mut self.editor, &format, out.as_deref(), None, true);
+                    self.say(done.map(|(_, said)| said));
+                }
+                Effect::Run { doc, cwd, runs } => self.kernels.run(&mut self.editor, doc, cwd, runs),
+                Effect::Interrupt { doc } => self.kernels.interrupt(doc),
+                Effect::RestartKernels { doc } => self.kernels.restart(&mut self.editor, doc),
                 other => rest.push(other),
             }
         }
+        #[cfg(feature = "youtube")]
+        self.youtube.keep_auto_upload(&self.editor);
         if !moved_visually {
             self.view.goal_x = None;
         }

@@ -287,8 +287,9 @@ fn command_line() {
     assert_eq!(ed.take_effects(), vec![Effect::ThemeChanged]);
     keys(&mut ed, ":theme no<Tab><CR>");
     assert_eq!(ed.theme.name, "nord");
-    keys(&mut ed, ":theme nord<Tab><CR>");
-    assert_eq!(ed.theme.name, "stet");
+    keys(&mut ed, ":theme <Tab><Tab><CR>");
+    let second = ed.themes.names().nth(1).unwrap().to_string();
+    assert_eq!(ed.theme.name, second);
     keys(&mut ed, ":theme bogus<CR>");
     assert!(ed.message.as_ref().unwrap().error);
     ed.take_effects();
@@ -645,6 +646,7 @@ fn external_changes_are_never_clobbered_silently() {
     std::fs::write(&path, "mine\n").unwrap();
     let mut ed = editor("");
     ed.open(&path).unwrap();
+    assert!(!ed.changed_on_disk());
     // A clean buffer follows the disk.
     std::fs::write(&path, "theirs\n").unwrap();
     filetime_bump(&path, 5);
@@ -654,6 +656,7 @@ fn external_changes_are_never_clobbered_silently() {
     keys(&mut ed, "Ax<Esc>");
     std::fs::write(&path, "theirs again\n").unwrap();
     filetime_bump(&path, 10);
+    assert!(ed.changed_on_disk(), "what closing asks about again");
     ed.check_disk();
     assert!(ed.message.as_ref().unwrap().error);
     keys(&mut ed, ":w<CR>");
@@ -661,6 +664,7 @@ fn external_changes_are_never_clobbered_silently() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs again\n");
     keys(&mut ed, ":w!<CR>");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirsx\n");
+    assert!(!ed.changed_on_disk());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1916,6 +1920,38 @@ fn what_stet_copied_comes_back_unchanged_and_goes_out_with_html() {
 }
 
 #[test]
+fn export_asks_the_shell_and_gdoc_copies_with_pictures_inside() {
+    let dir = temp_dir("gdoc");
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::write(dir.join("assets/a b.png"), [1, 2, 3, 4]).unwrap();
+    let taken = Taken::default();
+    let clipboard = Offered {
+        taken: taken.clone(),
+        ..Offered::default()
+    };
+    let text = "# Title\n\n![pic](assets/a%20b.png) and ![web](https://x.example/y.png)";
+    let mut ed = offered(&format!("|{text}"), clipboard);
+    ed.path = Some(dir.join("doc.md"));
+    keys(&mut ed, ":gdoc<CR>");
+    let gdoc = |out: Option<&str>| Effect::Export {
+        format: "gdoc".into(),
+        out: out.map(PathBuf::from),
+    };
+    assert_eq!(ed.take_effects(), vec![gdoc(None)]);
+    keys(&mut ed, ":export gdoc my file.docx<CR>:export rtf<CR>");
+    assert_eq!(ed.take_effects(), vec![gdoc(Some("my file.docx"))]);
+    assert!(ed.message.as_ref().unwrap().text.contains("cannot export as rtf"));
+    ed.copy_for_docs();
+    let (copied, html) = taken.borrow().clone();
+    let html = html.unwrap();
+    assert_eq!(copied.as_deref(), Some(text));
+    assert!(html.contains("<h1>Title</h1>"), "{html}");
+    assert!(html.contains(r#"src="data:image/png;base64,AQIDBA==""#), "{html}");
+    assert!(html.contains(r#"src="https://x.example/y.png""#), "{html}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_link_pasted_over_words_links_them() {
     let clipboard = || Offered {
         clip: Clip {
@@ -1996,6 +2032,8 @@ fn a_sheet_takes_the_keyboard_and_reports_its_buttons() {
     );
     keys(&mut ed, ":publish<CR>");
     assert_eq!(ed.take_effects(), vec![Effect::Publish]);
+    keys(&mut ed, ":youtube<CR>");
+    assert_eq!(ed.take_effects(), vec![Effect::YouTube]);
     let rows = vec![
         Row::note("about", "", "Words to read"),
         Row::secret("key", "Key", "paste it"),
@@ -2333,4 +2371,195 @@ fn table_rows_and_columns_insert_move_and_answer_to_the_mouse() {
         .map(|item| item.label.clone())
         .collect();
     assert!(labels.contains(&"Delete row".to_string()) && labels.contains(&"Align right".to_string()));
+}
+
+#[test]
+fn deleting_lines_runs_through_our_own_suggestions() {
+    let suggested = |start: &str, keys_: &str| {
+        let mut ed = suggesting(start);
+        keys(&mut ed, keys_);
+        assert!(
+            ed.message.is_none(),
+            "{keys_}: {:?}",
+            ed.message.as_ref().map(|m| &m.text)
+        );
+        normalized(&mut ed)
+    };
+    // A line we inserted is retracted, typed text and all.
+    assert_eq!(suggested("a\n|b\nc", "o<Esc>dd"), "a\nb\nc");
+    assert_eq!(suggested("a\n|b\nc", "ofoo<Esc>dd"), "a\nb\nc");
+    assert_eq!(suggested("a\n|b", "o<Esc>dd"), "a\nb");
+    // A deletion grows line by line.
+    assert_eq!(
+        suggested("a\n|b\nc\nd", "dddd"),
+        "a\n{--b\nc\n--}{>>id:s_00000000 by:Calvin<<}d"
+    );
+    assert_eq!(
+        suggested("a\n|b\nc", "dddd"),
+        "a\n{--b\nc--}{>>id:s_00000000 by:Calvin<<}"
+    );
+    // A line that runs into an insertion goes with it.
+    assert_eq!(
+        suggested("x\n|and\n\nIn", "o<Esc>kdd"),
+        "x\n{--and\n--}{>>id:s_00000000 by:Calvin<<}\nIn"
+    );
+    assert_eq!(suggested("a\n|b\nc", "dddduu"), "a\nb\nc");
+    // Another author's suggestion still has to be resolved first.
+    let mut ed = suggesting("|a {++b++}{>>id:s_0123abcd by:Agent<<}\nc");
+    keys(&mut ed, "dd");
+    assert!(ed.message.as_ref().unwrap().error);
+}
+
+// ----- command-line completion ----------------------------------------------
+
+fn cmdline(ed: &Editor) -> &str {
+    &ed.cmdline.as_ref().unwrap().text
+}
+
+#[test]
+fn tab_lists_commands_and_steps_through_them() {
+    let mut ed = editor("|");
+    keys(&mut ed, ":ta<Tab>");
+    let names: Vec<String> = ed
+        .completion()
+        .unwrap()
+        .items
+        .iter()
+        .map(|item| item.text.clone())
+        .collect();
+    // Listed by an alias when only the alias matches.
+    assert_eq!(names[..5], ["tabclose", "tabnew", "tabnext", "tabprevious", "task"]);
+    assert_eq!(cmdline(&ed), "tabclose");
+    keys(&mut ed, "<Tab><Down>");
+    assert_eq!(cmdline(&ed), "tabnext");
+    keys(&mut ed, "<Up>");
+    assert_eq!(cmdline(&ed), "tabnew");
+    keys(&mut ed, "<S-Tab><S-Tab>");
+    assert_eq!(cmdline(&ed), names.last().unwrap());
+    // Esc closes the list and keeps the line; a second closes the line.
+    keys(&mut ed, "<Esc>");
+    assert!(ed.completion().is_none());
+    assert!(ed.cmdline.is_some());
+    keys(&mut ed, "<Esc>");
+    assert!(ed.cmdline.is_none());
+}
+
+#[test]
+fn one_match_is_taken_with_room_for_its_argument() {
+    let mut ed = editor("|");
+    keys(&mut ed, ":atta<Tab>");
+    assert!(ed.completion().is_none());
+    assert_eq!(cmdline(&ed), "attach ");
+    assert_eq!(ed.cmdline_spec().unwrap().args, "<path>");
+    keys(&mut ed, "<Esc>:colo");
+    assert_eq!(
+        ed.cmdline_spec().unwrap().names[0],
+        "theme",
+        "an alias still shows its hint"
+    );
+    keys(&mut ed, "<Esc>:%s/a/b/");
+    assert_eq!(ed.cmdline_spec().unwrap().names[0], "%s");
+}
+
+#[test]
+fn arguments_complete_from_their_command() {
+    let mut ed = editor("|");
+    keys(&mut ed, ":run a<Tab>");
+    let names: Vec<String> = ed
+        .completion()
+        .unwrap()
+        .items
+        .iter()
+        .map(|item| item.text.clone())
+        .collect();
+    assert_eq!(names, ["all", "above", "stale"], "prefix first, then inside");
+    assert_eq!(cmdline(&ed), "run all");
+    // Typing filters the open list.
+    keys(&mut ed, "<BS><BS><BS>b");
+    let names: Vec<String> = ed
+        .completion()
+        .unwrap()
+        .items
+        .iter()
+        .map(|item| item.text.clone())
+        .collect();
+    assert_eq!(names, ["below", "above"], "prefix first, then inside");
+    keys(&mut ed, "<Esc>:suggest o<Tab>");
+    assert_eq!(ed.completion().unwrap().items.len(), 2);
+}
+
+#[test]
+fn paths_complete_from_the_documents_folder() {
+    let dir = temp_dir("cmdline-paths");
+    std::fs::create_dir(dir.join("drafts")).unwrap();
+    std::fs::write(dir.join("drafts/one.md"), "").unwrap();
+    std::fs::write(dir.join("dream.md"), "").unwrap();
+    std::fs::write(dir.join(".hidden"), "").unwrap();
+    std::fs::write(dir.join("note.md"), "").unwrap();
+    let mut ed = editor("");
+    ed.open(&dir.join("note.md")).unwrap();
+    keys(&mut ed, ":e dr<Tab>");
+    let names: Vec<String> = ed
+        .completion()
+        .unwrap()
+        .items
+        .iter()
+        .map(|item| item.text.clone())
+        .collect();
+    assert_eq!(names, ["drafts/", "dream.md"], "folders first");
+    // Enter on a folder looks inside it instead of running.
+    keys(&mut ed, "<CR>");
+    assert_eq!(cmdline(&ed), "e drafts/");
+    let names: Vec<String> = ed
+        .completion()
+        .unwrap()
+        .items
+        .iter()
+        .map(|item| item.text.clone())
+        .collect();
+    assert_eq!(names, ["drafts/one.md"]);
+    keys(&mut ed, "<Esc>");
+    keys(&mut ed, "<C-u>e .<Tab>");
+    assert_eq!(cmdline(&ed), "e .hidden");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn every_command_the_line_runs_is_listed() {
+    let mut ed = editor("|");
+    for spec in COMMANDS {
+        for name in spec.names {
+            if name.contains('s') && name.len() <= 2 {
+                continue;
+            }
+            keys(&mut ed, &format!(":{name}"));
+            assert_eq!(ed.cmdline_spec(), Some(spec), "{name}");
+            keys(&mut ed, "<Esc><Esc>");
+        }
+    }
+}
+
+#[test]
+fn line_formats_toggle_and_keep_the_cursor_on_its_text() {
+    let run = |text: &str, commands: &[&str]| {
+        let mut ed = editor_with_keys(text, "");
+        for command in commands {
+            ed.run_command(command);
+        }
+        let mut out = ed.buf.text();
+        out.insert(out.char_indices().nth(ed.cursor).map_or(out.len(), |(at, _)| at), '|');
+        out
+    };
+    assert_eq!(run("Ti|tle", &["heading"]), "# Ti|tle");
+    assert_eq!(run("Ti|tle", &["heading", "heading"]), "## Ti|tle");
+    assert_eq!(run("Ti|tle", &["heading"; 4]), "Ti|tle");
+    assert_eq!(run("it|em", &["bullet"]), "- it|em");
+    assert_eq!(run("- it|em", &["bullet"]), "it|em");
+    assert_eq!(run("- it|em", &["numbered"]), "1. it|em");
+    assert_eq!(run("- it|em", &["checklist"]), "- [ ] it|em");
+    assert_eq!(run("- [x] it|em", &["checklist"]), "it|em");
+    assert_eq!(run("  > it|em", &["bullet"]), "  > - it|em");
+    assert_eq!(run("sa|id", &["quote"]), "> sa|id");
+    assert_eq!(run("> sa|id", &["quote"]), "sa|id");
+    assert_eq!(run("|", &["checklist"]), "- [ ] |");
 }

@@ -1,11 +1,16 @@
 //! Turns editor state into a `Frame`, and answers the layout questions the
 //! core cannot: display-line motion, hit testing and scrolling.
 
+mod folds;
+pub(crate) mod outputs;
+mod refs;
+
 use crate::gpu::linear;
 use crate::images::{self, Decoded, Images};
 use crate::motion::{self, Tween};
 use crate::retouch::{self, Button, Retouch, Tool};
 use crate::text::{Face, Fonts, Layer as Depth, LineLayout, LineSpec, RowKind, TableRow, color, layout_line};
+use folds::folded;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
@@ -69,6 +74,10 @@ pub enum Target {
     Video(usize),
     /// The handle above a table's column: `(a line of the table, column)`.
     TableColumn(usize, usize),
+    /// A data ref's chip; the index is into this frame's chips.
+    DataRef(usize),
+    /// A code cell's fold handle, by the cell's index.
+    Fold(usize),
     /// The handle beside a table's row, by its line.
     TableRow(usize),
     /// The strips that add a column or a row at the end of the table on this line.
@@ -79,9 +88,17 @@ pub enum Target {
     SheetScrim,
     SheetRow(usize),
     SheetButton(usize),
+    /// The line between the document and the margin, dragged to move it.
+    Divider,
     /// The dimmed area around the menu.
     Scrim,
     MenuHint,
+    /// The dimmed page beside the file browser, when it is a drawer.
+    SidebarScrim,
+    /// Puts the on-screen keyboard away.
+    KeyboardDone,
+    /// Brings the on-screen keyboard up, to type.
+    Edit,
 }
 
 /// The sheet as last seen, so it can still be drawn leaving once the
@@ -151,9 +168,41 @@ struct Metrics {
     row: f32,
 }
 
+/// A line this long is tracked on its own: it costs tens of megabytes shaped.
+const HUGE: usize = 16 << 10;
+/// Most text the layout cache keeps between frames, in bytes.
+const BUDGET: usize = 1 << 20;
+
+/// Notes `key` as the most recently used huge line, used in frame `used`, and
+/// returns the keys of the oldest ones to drop to get back under `BUDGET`.
+/// Two always stay: the line being edited and one a pane still draws. None
+/// used in frame `floor` or later goes, as the frame being drawn holds them.
+fn touch_huge(huge: &mut Vec<(u64, usize, u64)>, key: u64, len: usize, used: u64, floor: u64) -> Vec<u64> {
+    huge.retain(|(k, ..)| *k != key);
+    huge.push((key, len, used));
+    let mut total: usize = huge.iter().map(|(_, len, _)| len).sum();
+    let mut dropped = Vec::new();
+    let mut at = 0;
+    while huge.len() > 2 && total > BUDGET && at < huge.len() {
+        if huge[at].2 < floor {
+            let (k, len, _) = huge.remove(at);
+            total -= len;
+            dropped.push(k);
+        } else {
+            at += 1;
+        }
+    }
+    dropped
+}
+
 pub struct View {
     pub fonts: Fonts,
     pub layouts: HashMap<u64, LineLayout>,
+    /// `(key, text bytes, frame used)` of the huge lines among `layouts`, least
+    /// recently used first.
+    huge: Vec<(u64, usize, u64)>,
+    /// Whether a frame is being drawn, and so holds the keys of its lines.
+    drawing: bool,
     pub images: Images,
     pub width: f32,
     pub height: f32,
@@ -161,6 +210,19 @@ pub struct View {
     pub zoom: f32,
     /// Height the window's own title bar buttons cover, in pixels.
     pub titlebar: f32,
+    /// Fingers, not a pointer: rows are tall enough to tap, the status line
+    /// carries what a keyboard shortcut would, and a narrow screen shows one
+    /// thing at a time.
+    pub touch: bool,
+    /// The on-screen keyboard is up; the status line offers to put it away.
+    pub keyboard: bool,
+    /// Typing on screen is asked for: the status line offers `edit` while
+    /// the keyboard is away, and the text is only read until it is tapped.
+    pub soft_keyboard: bool,
+    /// How far past the view's left, top, right and bottom edges the screen
+    /// goes on, in pixels: surfaces that reach an edge run on to the
+    /// screen's own, under its rounded corners and the keyboard.
+    pub bleed: [f32; 4],
     /// Sticky x for consecutive display-line moves.
     pub goal_x: Option<f32>,
     frame: u64,
@@ -169,6 +231,9 @@ pub struct View {
     mono_advance: Option<(u32, f32)>,
     focus: Option<Range<usize>>,
     targets: Vec<([f32; 4], Target)>,
+    /// How much of the width beside the sidebar the document takes when
+    /// the margin is open.
+    split_share: f32,
     /// What each video drawn this frame opens.
     videos: Vec<String>,
     /// The pictures drawn this frame.
@@ -199,6 +264,25 @@ pub struct View {
     tables: Vec<TableBox>,
     /// What of a table the pointer is over: `(first line, row line, column, part)`.
     hover: Option<(usize, usize, usize, Part)>,
+    /// Charts laid out, by what they were drawn from; and each one's
+    /// layout, by the picture it was drawn as.
+    chart_keys: HashMap<u64, String>,
+    charts: HashMap<String, stet_chart::Chart>,
+    /// What the chart under the pointer reads there: the picture and its readout.
+    chart_hover: Option<(String, stet_chart::Readout)>,
+    /// The files data refs name, read off the UI thread.
+    pub data: crate::data::Data,
+    /// Data ref chips drawn this frame, and the one under the pointer.
+    chips: Vec<refs::Chip>,
+    chip_hover: Option<refs::Chip>,
+    /// Each code cell's opening fence drawn this frame, `(rect, cell)`, and
+    /// the cell whose fence the pointer is over: its fold handle shows.
+    fences: Vec<([f32; 4], usize)>,
+    fence_hover: Option<usize>,
+    /// The data ref whose first rows show, by name, and under which line.
+    preview: Option<(String, usize)>,
+    /// Where the previewed ref's chip was drawn this frame.
+    preview_at: Option<[f32; 4]>,
 }
 
 /// A table on screen, in window coordinates.
@@ -225,22 +309,29 @@ enum Part {
 }
 
 impl View {
-    pub fn new(fonts: Fonts, images: Images) -> View {
+    pub fn new(fonts: Fonts, images: Images, data: crate::data::Data) -> View {
         View {
             fonts,
             layouts: HashMap::new(),
+            huge: Vec::new(),
+            drawing: false,
             images,
             width: 1000.0,
             height: 700.0,
             scale: 1.0,
             zoom: 1.0,
             titlebar: 0.0,
+            touch: false,
+            keyboard: false,
+            soft_keyboard: false,
+            bleed: [0.0; 4],
             goal_x: None,
             frame: 0,
             advance: None,
             mono_advance: None,
             focus: None,
             targets: Vec::new(),
+            split_share: 0.58,
             videos: Vec::new(),
             pictures: Vec::new(),
             retouch: None,
@@ -257,15 +348,31 @@ impl View {
             pointer: (-1.0, -1.0),
             tables: Vec::new(),
             hover: None,
+            chart_keys: HashMap::new(),
+            charts: HashMap::new(),
+            chart_hover: None,
+            data,
+            chips: Vec::new(),
+            chip_hover: None,
+            fences: Vec::new(),
+            fence_hover: None,
+            preview: None,
+            preview_at: None,
         }
     }
 
-    /// Notes where the mouse is. True if what it is over in a table
-    /// changed, so the frame needs drawing again.
+    /// Notes where the mouse is. True if what it is over in a table or a
+    /// chart or a cell fence changed, so the frame needs drawing again.
     pub fn pointer_moved(&mut self, x: f32, y: f32) -> bool {
         self.pointer = (x, y);
         let hover = self.table_hover();
-        std::mem::replace(&mut self.hover, hover) != hover
+        let chart = self.chart_hover();
+        let chart_changed = std::mem::replace(&mut self.chart_hover, chart) != self.chart_hover;
+        let chip = self.chip_hover();
+        let chip_changed = std::mem::replace(&mut self.chip_hover, chip) != self.chip_hover;
+        let fence = self.fence_at(x, y);
+        let fence_changed = std::mem::replace(&mut self.fence_hover, fence) != self.fence_hover;
+        (std::mem::replace(&mut self.hover, hover) != hover) | chart_changed | chip_changed | fence_changed
     }
 
     /// True if the table under the pointer is in the pane without the keyboard.
@@ -412,6 +519,7 @@ impl View {
     /// Drops shaped lines, after anything that changes how text looks.
     pub fn invalidate(&mut self) {
         self.layouts.clear();
+        self.huge.clear();
         self.advance = None;
         self.mono_advance = None;
     }
@@ -425,11 +533,31 @@ impl View {
         self.invalidate();
     }
 
+    /// A row's height, in points: at least a fingertip on a touch screen.
+    fn tap(&self, points: f32) -> f32 {
+        let points = if self.touch { points.max(40.0) } else { points };
+        (points * self.scale).round()
+    }
+
+    /// The whole screen, in the view's coordinates.
+    fn screen(&self) -> [f32; 4] {
+        let [left, top, right, bottom] = self.bleed;
+        [-left, -top, self.width + left + right, self.height + top + bottom]
+    }
+
+    /// On a phone the file browser is a drawer over the page, not a column
+    /// beside it: there is no room for both.
+    pub fn drawer(&self) -> bool {
+        self.touch && self.width < 600.0 * self.scale
+    }
+
     fn sidebar_width(&self, ed: &Editor) -> f32 {
-        if ed.sidebar.visible {
-            (250.0 * self.scale).min(self.width * 0.38).round()
-        } else {
+        if !ed.sidebar.visible {
             0.0
+        } else if self.drawer() {
+            (320.0 * self.scale).min(self.width * 0.86).round()
+        } else {
+            (250.0 * self.scale).min(self.width * 0.38).round()
         }
     }
 
@@ -442,18 +570,48 @@ impl View {
         }
     }
 
-    /// Where the document pane ends and the margin begins, if it is open.
+    /// The width the file browser takes from the editor area.
+    fn chrome_width(&self, ed: &Editor) -> f32 {
+        if self.drawer() { 0.0 } else { self.sidebar_width(ed) }
+    }
+
+    /// True if the document and its margin fit side by side. A touch screen
+    /// too narrow for two columns of writing shows the one being written in.
+    fn beside(&self, ed: &Editor) -> bool {
+        !self.touch || self.width - self.chrome_width(ed) - self.outline_width(ed) >= 560.0 * self.scale
+    }
+
+    /// Where the document pane ends and the margin begins, if both show.
     fn split(&self, ed: &Editor) -> Option<f32> {
-        let chrome = self.sidebar_width(ed) + self.outline_width(ed);
+        let chrome = self.chrome_width(ed) + self.outline_width(ed);
         let right = self.width - self.outline_width(ed);
-        ed.margin_visible().then(|| (chrome + (right - chrome) * 0.58).round())
+        (ed.margin_visible() && self.beside(ed)).then(|| (chrome + (right - chrome) * self.split_share).round())
+    }
+
+    /// Moves the line between the document and the margin to window x
+    /// position `x`, leaving each pane room to write in.
+    pub fn drag_split(&mut self, ed: &Editor, x: f32) {
+        let chrome = self.chrome_width(ed) + self.outline_width(ed);
+        let room = (self.width - self.outline_width(ed) - chrome).max(1.0);
+        let least = (240.0 * self.scale / room).min(0.5);
+        self.split_share = ((x - chrome) / room).clamp(least, 1.0 - least);
+    }
+
+    /// True if the margin is drawn as notes beside their pins, which move
+    /// with the document and not on their own.
+    pub fn notes_beside(&self, ed: &Editor) -> bool {
+        ed.margin_visible()
+            && self.beside(ed)
+            && !ed.in_margin()
+            && ed.config.pinned_notes
+            && self.pins.iter().any(|pin| pin.pinned())
     }
 
     /// True if a window x position is over the pane that does not have the
     /// keyboard.
     pub fn over_other_pane(&self, ed: &Editor, x: f32) -> bool {
         self.split(ed)
-            .is_some_and(|split| (x >= split) != ed.in_margin() && x >= self.sidebar_width(ed))
+            .is_some_and(|split| (x >= split) != ed.in_margin() && x >= self.chrome_width(ed))
             && x < self.width - self.outline_width(ed)
     }
 
@@ -487,7 +645,7 @@ impl View {
         };
         // With the margin open the editor area is two panes; these are the
         // metrics of whichever one `ed` currently holds.
-        let chrome = self.sidebar_width(ed) + self.outline_width(ed);
+        let chrome = self.chrome_width(ed) + self.outline_width(ed);
         let edge = self.width - self.outline_width(ed);
         let (origin, right) = match self.split(ed) {
             Some(split) if ed.in_margin() => (split, edge),
@@ -502,12 +660,8 @@ impl View {
             .max(advance * 12.0)
             .round();
         let ui = (13.0 * self.scale).round();
-        let row = (28.0 * self.scale).round();
-        let top = if ed.tab_count() > 1 {
-            (36.0 * self.scale).round()
-        } else {
-            0.0
-        };
+        let row = self.tap(28.0);
+        let top = if ed.tab_count() > 1 { self.tap(36.0) } else { 0.0 };
         Metrics {
             font,
             line,
@@ -519,7 +673,14 @@ impl View {
             chrome,
             top,
             top_pad: top + (line * 1.6).round(),
-            bottom: (self.height - line * 1.5).round(),
+            // The status line: on a touch screen, tall enough to tap.
+            bottom: (self.height
+                - if self.touch {
+                    (line * 1.5).max(self.tap(0.0))
+                } else {
+                    line * 1.5
+                })
+            .round(),
             ui,
             row,
         }
@@ -581,14 +742,15 @@ impl View {
             let advance = self.mono_advance(ed, m);
             let pad = advance.round();
             let count = shape.columns.len() as f32;
-            let natural: usize = shape.columns.iter().map(|column| column.width).sum();
             let fits = |width: f32| ((width - count * pad * 2.0 - 2.0) / advance).floor().max(0.0) as usize;
-            // A table too wide for the column may use the space beside it.
+            // A table keeps to the column and wraps its cells there; only one
+            // that cannot wrap narrow enough uses the space beside it, and
+            // only as much of it as it needs.
             let beside = (m.left - m.origin).min(m.right - m.left - m.column) - advance * 2.0;
-            let room = if natural <= fits(m.column) {
+            let room = if shape.least() <= fits(m.column) {
                 fits(m.column)
             } else {
-                fits(m.column + beside.max(0.0) * 2.0)
+                shape.least().min(fits(m.column + beside.max(0.0) * 2.0))
             };
             let widths: Vec<f32> = shape.fit(room).iter().map(|cells| *cells as f32 * advance).collect();
             let aligns: Vec<stet_core::table::Align> = shape.columns.iter().map(|column| column.align).collect();
@@ -665,7 +827,20 @@ impl View {
             layout
         });
         layout.last_used = self.frame;
+        let len = layout.text.len();
+        if len >= HUGE {
+            self.note_huge(key, len);
+        }
         key
+    }
+
+    /// Marks a huge line's layout as just used, and drops the oldest ones past
+    /// the budget. Edits arrive faster than frames, so this can't wait for one.
+    fn note_huge(&mut self, key: u64, len: usize) {
+        let floor = if self.drawing { self.frame } else { u64::MAX };
+        for old in touch_huge(&mut self.huge, key, len, self.frame, floor) {
+            self.layouts.remove(&old);
+        }
     }
 
     /// A single-row label, cached like any other line.
@@ -753,15 +928,20 @@ impl View {
         (m.line * 0.4).round()
     }
 
-    /// Full height of a line: wrapped text plus any images below it.
+    /// Full height of a line: wrapped text plus any images below it. A
+    /// folded line has no height of its own, only the outputs under it.
     fn line_height(&mut self, ed: &Editor, line: usize, m: &Metrics) -> f32 {
+        if folded(ed, line) {
+            return self.output_block(ed, line, m).map_or(0.0, |block| block.height);
+        }
         let key = self.line(ed, line, m);
         let images: f32 = self
             .line_images(ed, line, m)
             .iter()
             .map(|shown| shown.height + Self::image_gap(m))
             .sum();
-        self.layouts[&key].height + images
+        let outputs = self.output_block(ed, line, m).map_or(0.0, |block| block.height);
+        self.layouts[&key].height + images + outputs
     }
 
     /// Keeps the scroll position valid, and the end of the document from
@@ -888,10 +1068,12 @@ impl View {
         let mut key = key;
         for _ in 0..delta.unsigned_abs() {
             if delta > 0 {
+                // Folded lines are stepped over; a fold at the very end stops.
+                let next = (line + 1..=last).find(|&next| !folded(ed, next));
                 if row + 1 < self.layouts[&key].rows.len() {
                     row += 1;
-                } else if line < last {
-                    line += 1;
+                } else if let Some(next) = next {
+                    line = next;
                     key = self.line(ed, line, &m);
                     row = 0;
                 } else {
@@ -899,8 +1081,8 @@ impl View {
                 }
             } else if row > 0 {
                 row -= 1;
-            } else if line > 0 {
-                line -= 1;
+            } else if let Some(above) = (0..line).rev().find(|&above| !folded(ed, above)) {
+                line = above;
                 key = self.line(ed, line, &m);
                 row = self.layouts[&key].rows.len() - 1;
             } else {
@@ -927,6 +1109,13 @@ impl View {
             }
             top += height;
             line += 1;
+        }
+        // A click on a folded cell's outputs lands at the end of its summary.
+        if let Some(start) = ed
+            .notebook()
+            .and_then(|book| Some(book.cells[book.folded_over(line)?].fence.start))
+        {
+            return ed.buf.line_end(start);
         }
         let key = self.line(ed, line, &m);
         let layout = &self.layouts[&key];
@@ -1051,10 +1240,14 @@ impl View {
     pub fn frame(&mut self, ed: &mut Editor) -> Frame {
         ed.refresh();
         self.frame += 1;
+        self.drawing = true;
         self.now = Instant::now();
         self.targets.clear();
         self.videos.clear();
         self.pictures.clear();
+        self.chips.clear();
+        self.fences.clear();
+        self.preview_at = None;
         if self.retouch.as_ref().is_some_and(|retouch| retouch.gone(self.now)) {
             self.retouch = None;
         }
@@ -1074,8 +1267,9 @@ impl View {
         self.pins = if ed.margin_visible() { ed.pins() } else { Vec::new() };
         // The document first: where its lines fall decides where pinned
         // notes go.
-        let reveal = ed.margin_visible() && ed.take_reveal();
-        if ed.margin_visible() && ed.in_margin() {
+        let two = ed.margin_visible() && self.beside(ed);
+        let reveal = two && ed.take_reveal();
+        if two && ed.in_margin() {
             let mut layer = std::mem::take(&mut frame.base);
             ed.with_other_pane(|document| {
                 document.refresh();
@@ -1088,9 +1282,9 @@ impl View {
             self.body(ed, &mut frame.base, true);
         } else {
             self.body(ed, &mut frame.base, true);
-            if ed.margin_visible() {
+            if two {
                 let mut layer = std::mem::take(&mut frame.base);
-                let beside = ed.config.pinned_notes && self.pins.iter().any(|pin| pin.pinned());
+                let beside = self.notes_beside(ed);
                 ed.with_other_pane(|margin| {
                     margin.refresh();
                     if beside {
@@ -1106,21 +1300,39 @@ impl View {
             }
         }
         let m = self.metrics(ed);
+        if let Some(split) = self.split(ed) {
+            let reach = (4.0 * self.scale).round();
+            self.targets.push((
+                [split - reach, m.top, reach * 2.0, self.height - m.top],
+                Target::Divider,
+            ));
+        }
         frame.base.image_clip = [m.chrome, m.top, self.width - m.chrome, m.bottom - m.top];
         self.table_controls(ed, &mut frame.base);
 
         self.status(ed, &m, &mut frame.base);
         self.tabs(ed, &m, &mut frame.base);
-        self.sidebar(ed, &m, &mut frame.base);
+        // A drawer lies over the page; a column stands beside it.
+        let drawer = self.drawer();
+        self.sidebar(ed, &m, if drawer { &mut frame.over } else { &mut frame.base });
         self.outline_panel(ed, &m, &mut frame.base);
+        self.chart_readout(ed, &m, &mut frame.over);
+        self.preview_panel(ed, &m, &mut frame.over);
+        self.chip_card(ed, &m, &mut frame.over);
         self.palette(ed, &m, &mut frame.over);
         self.context_menu(ed, &m, &mut frame.over);
+        self.cmdline_popup(ed, &m, &mut frame.over);
         self.retouching(ed, m.ui, &mut frame.over);
         self.sheet(ed, &m, &mut frame.over);
-        if self.layouts.len() > 3000 {
+        // Bounded by text as well as count: a shaped line costs hundreds of
+        // bytes a character, and every edit to a long line leaves a copy.
+        if self.layouts.len() > 3000 || self.layouts.values().map(|layout| layout.text.len()).sum::<usize>() > BUDGET {
             let keep = self.frame - 1;
             self.layouts.retain(|_, layout| layout.last_used >= keep);
+            let layouts = &self.layouts;
+            self.huge.retain(|(k, ..)| layouts.contains_key(k));
         }
+        self.drawing = false;
         frame
     }
 
@@ -1128,8 +1340,17 @@ impl View {
     fn margin_surface(&mut self, ed: &Editor, m: &Metrics, layer: &mut Layer, focused: bool) {
         let c = ed.theme.colors;
         let hairline = self.scale.max(1.0);
+        // To the screen's own edges, wherever the pane reaches the view's.
+        let [_, screen_top, screen_width, screen_height] = self.screen();
+        let left = if m.origin <= 0.0 { -self.bleed[0] } else { m.origin };
+        let top = if m.top <= 0.0 { screen_top } else { m.top };
+        let right = if m.right >= self.width {
+            screen_width - self.bleed[0]
+        } else {
+            m.right
+        };
         layer.back.push(Quad {
-            rect: [m.origin, m.top, m.right - m.origin, self.height - m.top],
+            rect: [left, top, right - left, screen_height + screen_top - top],
             color: linear(c.panel, 1.0),
             radius: 0.0,
         });
@@ -1286,12 +1507,18 @@ impl View {
         let mut y = m.top_pad - ed.scroll_px;
         let mut line = ed.scroll_line;
         while y < m.bottom && line < ed.buf.line_count() {
+            if folded(ed, line) {
+                if let Some(block) = self.output_block(ed, line, &m) {
+                    y += self.draw_output(ed, block, line, y, &m, layer);
+                }
+                line += 1;
+                continue;
+            }
             let key = self.line(ed, line, &m);
             let images = self.line_images(ed, line, &m);
             let layout = &self.layouts[&key];
             let left = m.left - layout.hang.min(m.left - m.origin - m.advance);
             let (line_start, line_end) = (ed.buf.line_start(line), ed.buf.line_end(line));
-            let bytes = |chars: Range<usize>| layout.byte_of_col(chars.start)..layout.byte_of_col(chars.end);
 
             if !layout.edges.is_empty()
                 && let Some((lines, _)) = ed.table_at(line)
@@ -1332,6 +1559,12 @@ impl View {
                     Depth::Front => layer.front.push(quad),
                 }
             }
+            if !ed.doc().data_refs.is_empty() {
+                self.draw_chips(ed, line, key, left, y, &m, layer);
+            }
+            self.draw_fold(ed, line, key, left, y, &m, layer);
+            let layout = &self.layouts[&key];
+            let bytes = |chars: Range<usize>| layout.byte_of_col(chars.start)..layout.byte_of_col(chars.end);
             if let Some(matcher) = ed.search_highlight() {
                 for found in matcher.find_all(&layout.text) {
                     for (row, x0, x1) in layout.ranges(bytes(found)) {
@@ -1447,6 +1680,7 @@ impl View {
                 if y < m.bottom {
                     let rect = [m.left, y + gap * 0.5, width, height];
                     layer.images.push((id, rect));
+                    self.images.touch(&source, Instant::now());
                     let (top, bottom) = (rect[1].max(m.top), (rect[1] + height).min(m.bottom));
                     let seen = [m.left, top, width, bottom - top];
                     match source.video() {
@@ -1459,6 +1693,9 @@ impl View {
                     }
                 }
                 y += height + gap;
+            }
+            if let Some(block) = self.output_block(ed, line, &m) {
+                y += self.draw_output(ed, block, line, y, &m, layer);
             }
             line += 1;
         }
@@ -1539,36 +1776,93 @@ impl View {
             1 => "1 suggestion    ".to_string(),
             count => format!("{count} suggestions    "),
         };
-        let hint = format!("{} menu", ed.chord(false, "/"));
+        // A finger has no ⌘/: the word is the button.
+        let hint = if self.touch {
+            "menu".to_string()
+        } else {
+            format!("{} menu", ed.chord(false, "/"))
+        };
+        // Beside it, while the on-screen keyboard is up, the way to put it
+        // away; while it is away, the way to start typing.
+        let (done, done_target) = match () {
+            _ if self.touch && self.keyboard => ("done", Target::KeyboardDone),
+            _ if self.touch && self.soft_keyboard => ("edit", Target::Edit),
+            _ => ("", Target::KeyboardDone),
+        };
+        let buttons = if done.is_empty() {
+            hint.clone()
+        } else {
+            format!("{done}    {hint}")
+        };
         // Who is on the other end of `stet ctl wait`, if anyone.
         let agent = match &ed.agent {
             Some(agent) if agent.listening => format!("● {}    ", agent.name),
             Some(agent) => format!("◌ {} working    ", agent.name),
             None => String::new(),
         };
-        let right_text = format!(
-            "{pending}    {agent}{suggestions}{}{dirty}    {} words    {}:{}    {hint}",
+        // The notebook's kernels: idle, busy, starting or stopped.
+        let kernels: String = ed
+            .notebook()
+            .map(|book| {
+                book.kernels
+                    .iter()
+                    .map(|kernel| {
+                        let state = match () {
+                            _ if kernel.dead.is_some() => "stopped",
+                            _ if kernel.starting => "starting",
+                            _ if kernel.busy => "busy",
+                            _ => "idle",
+                        };
+                        format!("{} {state}    ", kernel.name)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let full = format!(
+            "{pending}    {agent}{kernels}{suggestions}{}{dirty}    {} words    {}:{}    {buttons}",
             ed.file_name(),
             ed.doc().words,
             line + 1,
             col + 1
         );
-        let key = self.label(ed, right_text.trim_start(), c.status, size, Face::Mono, false);
-        let width = self.layouts[&key].rows[0].width;
-        // Yield to a long message rather than overlap it.
-        if m.chrome + pad + left_width + pad < self.width - pad - width {
+        // Yield to a long message rather than overlap it. On a touch screen
+        // the buttons are the way to everything else, so what is said beside
+        // them gives way first and they stay.
+        let mut choices = vec![full];
+        if self.touch {
+            choices.push(format!("{}{dirty}    {buttons}", ed.file_name()));
+            choices.push(buttons.clone());
+        }
+        let room = self.width - pad - (m.chrome + pad + left_width + pad);
+        for (index, text) in choices.iter().enumerate() {
+            let text = text.trim_start();
+            let key = self.label(ed, text, c.status, size, Face::Mono, false);
+            let width = self.layouts[&key].rows[0].width;
+            let last = index + 1 == choices.len();
+            if width >= room && !(last && self.touch) {
+                continue;
+            }
             self.put(layer, key, self.width - pad - width, middle, clip, c.status);
-            let hint_width =
-                hint.chars().count() as f32 * width / right_text.trim_start().chars().count().max(1) as f32;
+            // Each button is its word and half the gap either side of it.
+            let advance = width / text.chars().count().max(1) as f32;
+            let (hint_width, done_width) = (
+                hint.chars().count() as f32 * advance,
+                done.chars().count() as f32 * advance,
+            );
+            let reach = (advance * 2.0).min(pad);
+            let menu_left = self.width - pad - hint_width - reach;
             self.targets.push((
-                [
-                    self.width - pad - hint_width,
-                    m.bottom,
-                    hint_width + pad,
-                    self.height - m.bottom,
-                ],
+                [menu_left, m.bottom, self.width - menu_left, self.height - m.bottom],
                 Target::MenuHint,
             ));
+            if !done.is_empty() {
+                let done_left = menu_left - reach - done_width - reach;
+                self.targets.push((
+                    [done_left, m.bottom, menu_left - done_left, self.height - m.bottom],
+                    done_target,
+                ));
+            }
+            break;
         }
     }
 
@@ -1636,14 +1930,25 @@ impl View {
             return;
         }
         let c = ed.theme.colors;
-        let width = m.chrome;
+        let width = self.sidebar_width(ed);
+        let screen = self.screen();
+        if self.drawer() {
+            // The page behind dims, and a tap on it puts the drawer away.
+            layer.back.push(Quad {
+                rect: screen,
+                color: [0.0, 0.0, 0.0, 0.28],
+                radius: 0.0,
+            });
+            self.targets
+                .push(([0.0, 0.0, self.width, self.height], Target::SidebarScrim));
+        }
         layer.back.push(Quad {
-            rect: [0.0, 0.0, width, self.height],
+            rect: [screen[0], screen[1], width - screen[0], screen[3]],
             color: linear(c.panel, 1.0),
             radius: 0.0,
         });
         layer.back.push(Quad {
-            rect: [width - self.scale.max(1.0), 0.0, self.scale.max(1.0), self.height],
+            rect: [width - self.scale.max(1.0), screen[1], self.scale.max(1.0), screen[3]],
             color: linear(c.rule, 0.6),
             radius: 0.0,
         });
@@ -1854,7 +2159,7 @@ impl View {
         let Some(menu) = &ed.context_menu else { return };
         let c = ed.theme.colors;
         let s = self.scale;
-        let row = (28.0 * s).round();
+        let row = self.tap(28.0);
         let pad = (12.0 * s).round();
         let gap = (9.0 * s).round();
         let labels: Vec<(u64, Option<u64>)> = menu
@@ -1937,6 +2242,133 @@ impl View {
         }
     }
 
+    /// Above the `:` line: the list Tab opened, or a hint for the command
+    /// being typed — how its argument is written and what it does.
+    fn cmdline_popup(&mut self, ed: &Editor, m: &Metrics, layer: &mut Layer) {
+        let c = ed.theme.colors;
+        let s = self.scale;
+        let row = (26.0 * s).round();
+        let pad = (12.0 * s).round();
+        let gap = (18.0 * s).round();
+        let size = m.font * 0.78;
+        let mut left = m.chrome + (m.advance * 2.0).round() - pad;
+        let bottom = m.bottom - (4.0 * s).round();
+        // An argument's list sits under the word it completes.
+        if let (Some(completion), Some(cmdline)) = (ed.completion(), &ed.cmdline)
+            && completion.start > 0
+        {
+            let before = format!(":{}", &cmdline.text[..completion.start]);
+            let key = self.label(ed, &before, c.text, size, Face::Mono, false);
+            left += self.layouts[&key].rows[0].width;
+        }
+        let mut rows: Vec<(String, &str, String, bool)> = Vec::new();
+        let mut first = 0;
+        if let Some(completion) = ed.completion() {
+            // A window of the list that keeps the chosen entry in sight.
+            let shown = 10.min(completion.items.len());
+            let selected = completion.selected.unwrap_or(0);
+            first = selected.saturating_sub(shown - 1);
+            for (index, item) in completion.items.iter().enumerate().skip(first).take(shown) {
+                rows.push((
+                    item.text.clone(),
+                    item.args,
+                    item.about.clone(),
+                    completion.selected == Some(index),
+                ));
+            }
+        } else if let Some(spec) = ed.cmdline_spec() {
+            let also = match &spec.names[1..] {
+                [] => String::new(),
+                others => format!("   also :{}", others.join(", :")),
+            };
+            rows.push((
+                format!(":{}", spec.names[0]),
+                spec.args,
+                format!("{}{also}", spec.about),
+                false,
+            ));
+        } else {
+            return;
+        }
+        let labels: Vec<(u64, Option<u64>, Option<u64>)> = rows
+            .iter()
+            .map(|(text, args, about, _)| {
+                let name = self.label(ed, text, c.text, size, Face::Mono, false);
+                let args = (!args.is_empty()).then(|| self.label(ed, args, c.status, size, Face::Mono, false));
+                let about = (!about.is_empty()).then(|| self.label(ed, about, c.status, m.ui, Face::Ui, false));
+                (name, args, about)
+            })
+            .collect();
+        let width_of =
+            |key: &Option<u64>, layouts: &HashMap<u64, LineLayout>| key.map_or(0.0, |key| layouts[&key].rows[0].width);
+        let space = (m.advance).round();
+        let lead = labels
+            .iter()
+            .map(|(name, args, _)| {
+                self.layouts[name].rows[0].width
+                    + width_of(args, &self.layouts)
+                    + if args.is_some() { space } else { 0.0 }
+            })
+            .fold(0.0, f32::max);
+        let about = labels
+            .iter()
+            .map(|(_, _, about)| width_of(about, &self.layouts))
+            .fold(0.0, f32::max);
+        let width = (lead + if about > 0.0 { gap + about } else { 0.0 } + pad * 2.0)
+            .min(self.width - left - 8.0 * s)
+            .round();
+        let height = rows.len() as f32 * row + 8.0 * s;
+        let top = (bottom - height).round();
+        let radius = 8.0 * s;
+        layer.back.push(Quad {
+            rect: [left - s, top - s, width + s * 2.0, height + s * 2.0],
+            color: linear(c.rule, 1.0),
+            radius: radius + s,
+        });
+        layer.back.push(Quad {
+            rect: [left, top, width, height],
+            color: linear(c.panel, 1.0),
+            radius,
+        });
+        let clip = [left, top, left + width, top + height];
+        let mut at = top + 4.0 * s;
+        for ((_, _, _, chosen), (name, args, about)) in rows.iter().zip(labels) {
+            if *chosen {
+                layer.back.push(Quad {
+                    rect: [left + 4.0 * s, at, width - 8.0 * s, row],
+                    color: linear(c.panel_active, 1.0),
+                    radius: 5.0 * s,
+                });
+            }
+            let middle = at + row / 2.0;
+            let mut x = left + pad;
+            x += self.put(layer, name, x, middle, clip, c.text);
+            if let Some(args) = args {
+                self.put(layer, args, x + space, middle, clip, c.status);
+            }
+            if let Some(about) = about {
+                self.put(layer, about, left + pad + lead + gap, middle, clip, c.status);
+            }
+            at += row;
+        }
+        // Where the list goes on from, when there is more of it.
+        if let Some(completion) = ed.completion()
+            && completion.items.len() > rows.len()
+        {
+            let count = format!("{}–{} of {}", first + 1, first + rows.len(), completion.items.len());
+            let key = self.label(ed, &count, c.status, m.ui * 0.85, Face::Ui, false);
+            let count_width = self.layouts[&key].rows[0].width;
+            self.put(
+                layer,
+                key,
+                left + width - pad - count_width,
+                top - row / 2.0,
+                [left, top - row, left + width, top],
+                c.status,
+            );
+        }
+    }
+
     /// A sheet: settings and actions in the command menu's own panel, in
     /// the same place and to the same measure, so one reads as a page of
     /// the other. Opened from the menu, the panel stays and its contents
@@ -1952,7 +2384,7 @@ impl View {
         let left = ((self.width - width) / 2.0).round();
         let top = (self.height * 0.14).max(self.titlebar + 12.0 * s).round();
         let input_height = (48.0 * s).round();
-        let row = (32.0 * s).round();
+        let row = self.tap(32.0);
         let footer = (30.0 * s).round();
         let pad = (16.0 * s).round();
         let rule = (9.0 * s).round();
@@ -2004,7 +2436,7 @@ impl View {
 
         // The page dims with the panel, unless the menu had dimmed it already.
         layer.back.push(Quad {
-            rect: [0.0, 0.0, self.width, self.height],
+            rect: self.screen(),
             color: [0.0, 0.0, 0.0, 0.28 * if pushed { 1.0 } else { open }],
             radius: 0.0,
         });
@@ -2187,7 +2619,7 @@ impl View {
         let open = retouch.openness(self.now);
         let black = |alpha: f32| [0.0, 0.0, 0.0, alpha];
         layer.back.push(Quad {
-            rect: [0.0, 0.0, self.width, self.height],
+            rect: self.screen(),
             color: black(0.78 * open),
             radius: 0.0,
         });
@@ -2476,17 +2908,21 @@ impl View {
             self.palette_scroll = 0;
             return;
         };
-        const ROWS: usize = 11;
         let c = ed.theme.colors;
         let s = self.scale;
         let width = (640.0 * s).min(self.width - 32.0 * s).round();
         let left = ((self.width - width) / 2.0).round();
         let top = (self.height * 0.14).max(self.titlebar + 12.0 * s).round();
         let input_height = (48.0 * s).round();
-        let row = (32.0 * s).round();
+        let row = self.tap(32.0);
         let header = (26.0 * s).round();
         let footer = (30.0 * s).round();
         let pad = (16.0 * s).round();
+        // As many rows as fit above the bottom of the view, which on a phone
+        // is the top of the keyboard; eleven where there is room for them.
+        let room = self.height - top - input_height - header * 2.0 - footer - 24.0 * s;
+        #[allow(non_snake_case)]
+        let ROWS = ((room / row).floor().max(3.0) as usize).min(11);
 
         let count = palette.matches.len();
         if palette.selected < self.palette_scroll {
@@ -2516,7 +2952,7 @@ impl View {
             .flatten();
 
         layer.back.push(Quad {
-            rect: [0.0, 0.0, self.width, self.height],
+            rect: self.screen(),
             color: [0.0, 0.0, 0.0, 0.28],
             radius: 0.0,
         });
@@ -2661,5 +3097,42 @@ impl View {
             clip,
             c.status,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn huge_lines_are_dropped_oldest_first_past_the_budget() {
+        let mut huge = Vec::new();
+        let big = BUDGET / 3 + 1;
+        let free = u64::MAX;
+        assert!(touch_huge(&mut huge, 1, big, 0, free).is_empty());
+        assert!(touch_huge(&mut huge, 2, big, 0, free).is_empty());
+        // Touching one again only moves it up.
+        assert!(touch_huge(&mut huge, 1, big, 0, free).is_empty());
+        // The third tips it over: the least recently used goes.
+        assert_eq!(touch_huge(&mut huge, 3, big, 0, free), vec![2]);
+        // A flood of keys, as when typing outruns frames, leaves two.
+        for key in 10..100 {
+            touch_huge(&mut huge, key, 20 * BUDGET, 0, free);
+        }
+        let keys = |huge: &Vec<(u64, usize, u64)>| huge.iter().map(|(k, ..)| *k).collect::<Vec<_>>();
+        assert_eq!(keys(&huge), vec![98, 99]);
+    }
+
+    #[test]
+    fn huge_lines_the_drawn_frame_holds_stay() {
+        let mut huge = Vec::new();
+        let big = BUDGET / 2;
+        // Stale copies from typing between frames, then frame 5 draws three.
+        touch_huge(&mut huge, 1, big, 4, u64::MAX);
+        for key in 10..13 {
+            touch_huge(&mut huge, key, big, 5, 5);
+        }
+        let keys: Vec<u64> = huge.iter().map(|(k, ..)| *k).collect();
+        assert_eq!(keys, vec![10, 11, 12]);
     }
 }

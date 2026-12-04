@@ -1,6 +1,6 @@
 ---
 name: stet
-description: Work with the user inside their Stet markdown editor - see what they have open, read the live (unsaved) text, propose edits as suggestions they accept or reject, insert text or images at their cursor, and take requests they send from the editor. Also covers installing Stet and this skill. Use when the user asks for help writing or editing a document they have open in Stet, says "my editor/draft/doc", asks you to listen for requests from Stet, or asks to install or set up Stet.
+description: Work with the user inside their Stet markdown editor - see what they have open, read the live (unsaved) text, propose edits as suggestions they accept or reject, insert text or images at their cursor, run the code cells of a notebook and read their outputs, and take requests they send from the editor. Also covers installing Stet and this skill. Use when the user asks for help writing or editing a document they have open in Stet, mentions their notebook, cells, kernel or a cell's output, says "my editor/draft/doc", asks you to listen for requests from Stet, or asks to install or set up Stet.
 ---
 
 # Working in the user's Stet editor
@@ -155,6 +155,116 @@ stet ctl edit --margin --old "TODO check date" --new "Confirmed: March 2021"
 - A message from the editor carries `"in_margin": true` when the user wrote
   it from the margin pane.
 
+## Notebooks
+
+A markdown document is a notebook when its front matter says `kernel: python3`
+(or `notebook: true`), or after `:notebook`. Its fenced code blocks are
+cells; outputs show under them and are kept in `.stet/<name>.out.json`, never
+in the text. A cell is named by its number, from 1, or by an id written
+` ```python {#load}`. ` {kernel=NAME}` picks a kernel; `.norun` skips one.
+
+```sh
+stet ctl cells                   # every cell: lang, lines, status, count, stale, who ran it, a summary
+stet ctl run 3 --wait            # run cell 3 and wait; prints its outputs
+stet ctl run stale --wait        # cells whose code changed since they ran (or never ran)
+stet ctl run --wait              # all of them, top to bottom
+stet ctl output load             # one cell's outputs (Jupyter JSON)
+stet ctl vars                    # what the Python kernel holds: name, type, size, repr
+stet ctl kernel list             # what can run here, and what runs for this document
+stet ctl kernel interrupt        # stop the run in progress
+stet ctl kernel restart          # forget every variable (ask first: it loses their state)
+```
+
+Code cells fold: a folded cell shows its opening fence, a "▸ N lines" pill
+and its outputs. The user folds with `za`/`zc`/`zo` (one cell), `zM`/`zR`
+(all), a click on the pill, or `:fold [all|none|<cell>]`. Folds are kept in
+`.stet/<name>.out.json`. `stet ctl command "fold all"` folds every cell;
+fold only when asked, since it changes what they see.
+
+- Python, R and Julia cells run on Jupyter kernels and share variables
+  within the document. `sh`, `node`, `sql` (duckdb, sqlite3), `ruby` and the
+  like run each cell as a fresh process.
+- Runs are attributed: the output says "run by Claude" (`--author` changes
+  it). Prefer `run N` over `run` when one cell answers the question; a full
+  run can be slow and changes what the user sees.
+- A failure stops the queue behind it; those cells come back `aborted`.
+  Read the error's `traceback`, propose the fix as a suggestion, and rerun
+  only once they accept it (or when they asked you to fix it directly).
+- Pictures come back as `{"path": ...}`: open the file to look at a chart.
+  Tables come as `application/vnd.stet.table+json` (`columns`, `rows`,
+  `total`). Long text is cut at 4000 characters.
+- `vars` runs quietly and moves no execution counts; use it rather than
+  adding a cell to print things.
+- To add analysis, suggest a new fenced cell, then run it by number once it
+  is accepted (`cells` gives the new numbering).
+- Charts come back as `application/vnd.stet.chart+json` (a Vega-Lite
+  subset): matplotlib, Altair and plotly figures are drawn natively. Prefer
+  a simple `plt.plot`/`bar` or Altair to a custom-styled figure.
+
+### Data refs
+
+A link reference definition that names a data file is a data ref:
+
+```markdown
+Signups come from [signups]; the users table is [users].
+
+[signups]: data/signups.parquet
+[users]: app.db#users
+```
+
+`.csv .tsv .json .jsonl .parquet .arrow .sqlite/.db` (`#table` picks a
+database table). In the window `[signups]` is a chip with the file's shape.
+
+```sh
+stet ctl data                    # every ref: name, path, file, line
+stet ctl data schema signups     # columns, types, row count; no kernel needed
+stet ctl data peek signups --rows 5
+```
+
+- Read the schema with `data` before writing code against a file.
+- In Python cells `refs.signups` is the file as a DataFrame (loaded lazily,
+  reloaded when it changes). `stet.publish(df, "clean")` saves it to
+  `.stet/data/clean.parquet` and suggests `[clean]: ...` for the user to
+  accept.
+- A ` ```chart ` fence holding a JSON spec with `"data": {"ref": "signups"}`
+  draws a chart with no kernel. Suggest one when a plain chart of a ref
+  answers the question.
+
+### Jupyter files
+
+```sh
+stet import nb.ipynb             # nb.md, outputs kept beside it (.stet/)
+stet export doc.md --ipynb       # back to Jupyter, last outputs included
+stet export doc.md --html        # one page to share: prose, code, outputs, charts
+stet export doc.md --pdf --no-code   # a PDF report: prose and outputs, no code
+```
+
+### Word and Google Docs
+
+```sh
+stet ctl import '<Google Docs link>' [out.md] [--account me@work.com]   # imports and opens it as a tab
+stet ctl import report.docx                 # same for a Word file (or .ipynb)
+stet ctl export docx [out.docx] [--doc D]   # the live text; suggestions → tracked changes
+stet ctl export pdf [out.pdf]               # a PDF report; folded cells print without their code
+stet ctl export gdoc [--no-open]            # to Google Docs: paste, or a .docx for Drive
+```
+
+- Import: suggestions arrive as CriticMarkup (read them with `stet ctl read`,
+  they are the writer's to accept); comments go to the margin as
+  `## Comment from <name>` sections pinned with `@ <words>` (read with
+  `--margin`). Answer a comment by writing under it in the margin.
+- Export: suggestions become tracked changes and pinned margin sections
+  become comments. To leave a comment for Google Docs, add a margin section
+  pinned to the words (`stet ctl edit --margin --at end --text "## Check\n@ the words\n\nwhy?"`).
+- `gdoc` with no review copies to the clipboard and opens a new doc; with
+  review it writes a `.docx` and opens Drive. Either way the user finishes in
+  the browser (paste, or drop the file in). The reply's `action` says which
+  (`copied`, `upload`, `wrote`).
+- No OAuth: a doc shared by link is fetched directly; any other is downloaded
+  by the user's browser and read from Downloads, so they may need to pick an
+  account there. Pass `--account` when they have several Google logins.
+- `stet import`/`stet export` do the same without a running window.
+
 ## 4. Direct edits (only when asked)
 
 ```sh
@@ -228,6 +338,9 @@ stet ctl wait --name Claude
   cursor or where they said.
 - When you have acted, tell them in one line:
   `stet ctl say --text "Suggested a tighter opening - accept or reject it."`
+- In a notebook the message also has `cell`: the cell their cursor is in,
+  its status and its outputs (see Notebooks). "Why does this fail?" is
+  answered from that, without another call.
 - Then run `stet ctl wait` again to stay connected. Stop when the user tells
   you to, or when Stet is no longer running.
 
@@ -242,6 +355,7 @@ stet ctl keys "<D-/>"                 # keys in vim notation; <D-…> is Cmd, <C
 stet ctl type "some text"             # typed as the keyboard would
 stet ctl click 320 200                # a click at a point in the window; add `right` for the menu
 stet ctl drag 320 200 480 260         # press, move and let go
+stet ctl move 320 200                 # the pointer there: a chart's readout, a data ref's schema
 stet ctl shot /tmp/stet.png           # a picture of what the window shows right now
 ```
 
@@ -258,5 +372,6 @@ stet ctl shot /tmp/stet.png           # a picture of what the window shows right
 2. Never write the document's file on disk, and never save it for them.
 3. Do not accept or reject suggestions, yours or theirs.
 4. One request, one focused change. Say what you did in a line.
-5. If something fails twice, tell the user what happened instead of working
+5. Do not restart a notebook's kernel or run every cell unless asked.
+6. If something fails twice, tell the user what happened instead of working
    around it.

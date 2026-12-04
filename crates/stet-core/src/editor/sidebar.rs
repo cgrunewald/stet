@@ -135,6 +135,14 @@ impl Editor {
         }
     }
 
+    /// Makes `dir` the folder the file browser shows, and shows it.
+    pub fn set_folder(&mut self, dir: PathBuf) {
+        self.sidebar.root = dir;
+        self.sidebar.expanded.clear();
+        self.sidebar_show();
+        self.sidebar.focused = true;
+    }
+
     /// Hidden → shown with focus → hidden. Shown without focus takes focus.
     pub fn toggle_sidebar(&mut self) {
         self.close_group();
