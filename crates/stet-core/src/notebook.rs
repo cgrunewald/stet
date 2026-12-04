@@ -325,6 +325,9 @@ pub struct Slot {
     /// When the run started and how long it took, in milliseconds.
     pub started_ms: Option<u64>,
     pub took_ms: Option<u64>,
+    /// What the run defined is gone from the kernel (a Lean cell above it
+    /// ran again), so it counts as stale though its code is the same.
+    pub forgotten: bool,
     /// A `clear_output(wait=True)` is waiting for the next output.
     clear_on_next: bool,
 }
@@ -334,7 +337,7 @@ pub struct Slot {
 pub struct Match {
     /// Index into [`Notebook::slots`].
     pub slot: usize,
-    /// The code changed since the slot's run.
+    /// The code changed since the slot's run, or what it ran was forgotten.
     pub stale: bool,
 }
 
@@ -358,7 +361,7 @@ impl Notebook {
             taken.insert(slot);
             found[cell] = Some(Match {
                 slot,
-                stale: self.slots[slot].hash != cells[cell].hash,
+                stale: self.slots[slot].forgotten || self.slots[slot].hash != cells[cell].hash,
             });
         };
         for (at, cell) in cells.iter().enumerate() {
@@ -432,6 +435,7 @@ impl Notebook {
                     ran_by: None,
                     started_ms: None,
                     took_ms: None,
+                    forgotten: false,
                     clear_on_next: false,
                 });
                 self.slots.len() - 1
@@ -448,6 +452,7 @@ impl Notebook {
         slot.ran_by = ran_by;
         slot.started_ms = None;
         slot.took_ms = None;
+        slot.forgotten = false;
         slot.clear_on_next = false;
         self.dirty = true;
         slot.uid
@@ -461,10 +466,21 @@ impl Notebook {
         self.slots.iter_mut().find(|slot| slot.uid == uid)
     }
 
+    /// What these slots' runs defined is gone from the kernel.
+    pub fn forgotten(&mut self, uids: &[u64]) {
+        for uid in uids {
+            if let Some(slot) = self.slot_mut(*uid) {
+                slot.forgotten = true;
+            }
+        }
+    }
+
     pub fn started(&mut self, uid: u64, now_ms: u64) {
         if let Some(slot) = self.slot_mut(uid) {
             slot.status = Status::Running;
             slot.started_ms = Some(now_ms);
+            // Forgotten while it waited its turn: this run brings it back.
+            slot.forgotten = false;
         }
     }
 
@@ -539,7 +555,7 @@ impl Notebook {
         let entries: Vec<Value> = slots
             .into_iter()
             .map(|slot| {
-                json!({
+                let mut entry = json!({
                     "id": slot.id,
                     "hash": slot.hash,
                     "index": slot.index,
@@ -550,7 +566,11 @@ impl Notebook {
                     "started_ms": slot.started_ms,
                     "took_ms": slot.took_ms,
                     "outputs": slot.outputs.iter().map(|item| item.to_json(slot.count)).collect::<Vec<_>>(),
-                })
+                });
+                if slot.forgotten {
+                    entry["forgotten"] = json!(true);
+                }
+                entry
             })
             .collect();
         let present: HashSet<String> = cells.iter().map(Cell::fold_key).collect();
@@ -589,6 +609,7 @@ impl Notebook {
                 ran_by: text("ran_by"),
                 started_ms: number("started_ms"),
                 took_ms: number("took_ms"),
+                forgotten: cell.get("forgotten").and_then(Value::as_bool).unwrap_or(false),
                 clear_on_next: false,
             });
         }
@@ -802,6 +823,28 @@ mod tests {
         let found = notebook.matching(&edited);
         assert_eq!(found[1].map(|found| found.stale), Some(true));
         assert_eq!(found[2].map(|found| found.stale), Some(false));
+    }
+
+    #[test]
+    fn forgotten_cells_are_stale_until_they_start_again() {
+        let mut notebook = Notebook::default();
+        let cells = doc("```lean\ndef a := 1\n```\n\n```lean\n#eval a\n```\n");
+        run(&mut notebook, &cells, 0, "");
+        let second = run(&mut notebook, &cells, 1, "1\n");
+        notebook.forgotten(&[second]);
+        let found = notebook.matching(&cells);
+        assert_eq!(found[0].map(|found| found.stale), Some(false));
+        assert_eq!(found[1].map(|found| found.stale), Some(true));
+
+        // Kept across a save and a load.
+        let again = Notebook::from_json(&notebook.to_json(&cells));
+        assert_eq!(again.matching(&cells)[1].map(|found| found.stale), Some(true));
+
+        // Forgotten while queued: starting the run clears it.
+        let uid = notebook.queue(&cells, 1, None);
+        notebook.forgotten(&[uid]);
+        notebook.started(uid, 0);
+        assert_eq!(notebook.matching(&cells)[1].map(|found| found.stale), Some(false));
     }
 
     #[test]

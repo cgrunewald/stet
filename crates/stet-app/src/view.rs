@@ -78,6 +78,8 @@ pub enum Target {
     DataRef(usize),
     /// A code cell's fold handle, by the cell's index.
     Fold(usize),
+    /// A proof's heading or one of its steps, in a Lean cell's output.
+    ProofFold(u64),
     /// The handle beside a table's row, by its line.
     TableRow(usize),
     /// The strips that add a column or a row at the end of the table on this line.
@@ -279,6 +281,9 @@ pub struct View {
     /// the cell whose fence the pointer is over: its fold handle shows.
     fences: Vec<([f32; 4], usize)>,
     fence_hover: Option<usize>,
+    /// Proofs and proof steps folded in Lean cells' outputs, by the key
+    /// their rows were drawn with. Kept for the session.
+    proof_folds: std::collections::HashSet<u64>,
     /// The data ref whose first rows show, by name, and under which line.
     preview: Option<(String, usize)>,
     /// Where the previewed ref's chip was drawn this frame.
@@ -356,6 +361,7 @@ impl View {
             chip_hover: None,
             fences: Vec::new(),
             fence_hover: None,
+            proof_folds: std::collections::HashSet::new(),
             preview: None,
             preview_at: None,
         }

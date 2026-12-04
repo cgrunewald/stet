@@ -114,7 +114,7 @@ impl Kernels {
         };
         let spec = spec.clone();
         let started = self.kernel_for(ed, doc, cwd, &spec);
-        let id = started.kernel.execute(&run.code);
+        let id = started.kernel.execute_cell(&run.code, run.uid, &run.classes);
         started.runs.insert(id, run.uid);
     }
 
@@ -447,6 +447,7 @@ fn apply(ed: &mut Editor, started: &mut Started, event: Event) {
                 ed.notebook_finished(doc, uid, status, count, took.map(|took| took.as_millis() as u64));
             }
         }
+        Event::Forgotten(cells) => ed.notebook_forgotten(doc, &cells),
         Event::Died(why) => {
             for (_, probe) in started.probes.drain() {
                 let _ = probe
@@ -700,7 +701,7 @@ mod tests {
         let mut ed = editor("[signups]: data/s.csv\n[site]: https://x.io/a.csv\n");
         ed.path = Some(PathBuf::from("/notes/a.md"));
         let doc = ed.doc_id();
-        // Joined as the platform joins paths: with `\` on Windows.
+        // Joined the platform's way: `\` on Windows.
         let signups = PathBuf::from("/notes").join("data/s.csv");
         assert_eq!(
             refs_json(&mut ed, doc),
