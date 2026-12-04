@@ -454,6 +454,9 @@ impl Running {
             editor.toggle_sidebar();
             editor.sidebar.focused = false;
         }
+        if editor.config.outline {
+            editor.toggle_outline_panel();
+        }
         let mut view = View::new(
             fonts,
             Images::new(wake.clone(), platform::cache_dir()),
@@ -1086,6 +1089,9 @@ impl Running {
             Some(Target::Tab(index)) => editor.switch_tab(index),
             Some(Target::SidebarRow(index)) => editor.sidebar_click(index, command),
             Some(Target::Sidebar) => editor.sidebar.focused = true,
+            Some(Target::OutlineRow(index)) => editor.outline_panel_click(index),
+            Some(Target::OutlineFold(index)) => editor.outline_panel_fold(index),
+            Some(Target::Outline) => {}
             Some(Target::MenuHint) => editor.open_palette(PaletteKind::Help),
             Some(Target::KeyboardDone) => self.keyboard_wanted = false,
             Some(Target::Edit) => {
@@ -1394,7 +1400,16 @@ impl Running {
         if session.editor.palette.is_some() || session.editor.sheet.is_some() || session.view.retouch.is_some() {
             return;
         }
-        if matches!(over, Some(Target::Sidebar | Target::SidebarRow(_))) {
+        if matches!(
+            over,
+            Some(Target::Outline | Target::OutlineRow(_) | Target::OutlineFold(_))
+        ) {
+            let rows = (pixels / (28.0 * session.view.scale)).round() as isize;
+            session.view.scroll_outline(
+                &mut session.editor,
+                if rows == 0 { pixels.signum() as isize } else { rows },
+            );
+        } else if matches!(over, Some(Target::Sidebar | Target::SidebarRow(_))) {
             let rows = (pixels / (28.0 * session.view.scale)).round() as isize;
             session.view.scroll_sidebar(
                 &mut session.editor,
