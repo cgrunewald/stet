@@ -700,7 +700,12 @@ mod tests {
         let mut ed = editor("[signups]: data/s.csv\n[site]: https://x.io/a.csv\n");
         ed.path = Some(PathBuf::from("/notes/a.md"));
         let doc = ed.doc_id();
-        assert_eq!(refs_json(&mut ed, doc), Some(json!({ "signups": "/notes/data/s.csv" })));
+        // Joined as the platform joins paths: with `\` on Windows.
+        let signups = PathBuf::from("/notes").join("data/s.csv");
+        assert_eq!(
+            refs_json(&mut ed, doc),
+            Some(json!({ "signups": signups.to_string_lossy() }))
+        );
         assert_eq!(refs_json(&mut ed, doc + 1000), None);
     }
 }
