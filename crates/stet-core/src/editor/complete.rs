@@ -122,6 +122,33 @@ pub const COMMANDS: &[Spec] = &[
     spec(&["italic"], "", "Make the selection italic", Values::None),
     spec(&["link"], "", "Make the selection a link", Values::None),
     spec(&["task"], "", "Toggle the task on this line", Values::None),
+    spec(&["folder"], "", "Choose the folder to work in", Values::None),
+    spec(&["code"], "", "Make the selection inline code", Values::None),
+    spec(
+        &["heading"],
+        "",
+        "Make this line a heading, a level deeper each time",
+        Values::None,
+    ),
+    spec(
+        &["bullet"],
+        "",
+        "Make this line a bulleted item, or plain again",
+        Values::None,
+    ),
+    spec(
+        &["numbered"],
+        "",
+        "Make this line a numbered item, or plain again",
+        Values::None,
+    ),
+    spec(
+        &["checklist"],
+        "",
+        "Make this line a task, or plain again",
+        Values::None,
+    ),
+    spec(&["quote"], "", "Make this line a quote, or plain again", Values::None),
     spec(
         &["table", "tableformat", "tf"],
         "[columns rows]",

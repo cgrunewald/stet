@@ -2404,3 +2404,28 @@ fn every_command_the_line_runs_is_listed() {
         }
     }
 }
+
+#[test]
+fn line_formats_toggle_and_keep_the_cursor_on_its_text() {
+    let run = |text: &str, commands: &[&str]| {
+        let mut ed = editor_with_keys(text, "");
+        for command in commands {
+            ed.run_command(command);
+        }
+        let mut out = ed.buf.text();
+        out.insert(out.char_indices().nth(ed.cursor).map_or(out.len(), |(at, _)| at), '|');
+        out
+    };
+    assert_eq!(run("Ti|tle", &["heading"]), "# Ti|tle");
+    assert_eq!(run("Ti|tle", &["heading", "heading"]), "## Ti|tle");
+    assert_eq!(run("Ti|tle", &["heading"; 4]), "Ti|tle");
+    assert_eq!(run("it|em", &["bullet"]), "- it|em");
+    assert_eq!(run("- it|em", &["bullet"]), "it|em");
+    assert_eq!(run("- it|em", &["numbered"]), "1. it|em");
+    assert_eq!(run("- it|em", &["checklist"]), "- [ ] it|em");
+    assert_eq!(run("- [x] it|em", &["checklist"]), "it|em");
+    assert_eq!(run("  > it|em", &["bullet"]), "  > - it|em");
+    assert_eq!(run("sa|id", &["quote"]), "> sa|id");
+    assert_eq!(run("> sa|id", &["quote"]), "sa|id");
+    assert_eq!(run("|", &["checklist"]), "- [ ] |");
+}

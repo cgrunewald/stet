@@ -289,6 +289,7 @@ impl Editor {
             command("Tidy the table", ":table".to_string(), "table"),
             command("Add a table row", ":table row".to_string(), "table row"),
             command("Add a table column", ":table column".to_string(), "table column"),
+            command("Open a folder…", ":folder".to_string(), "folder"),
             command("Bold", chord(false, "B"), "bold"),
             command("Italic", chord(false, "I"), "italic"),
             command("Insert a link", chord(false, "K"), "link"),
