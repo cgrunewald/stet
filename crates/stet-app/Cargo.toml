@@ -20,11 +20,11 @@ stet-data = { path = "../stet-data" }
 stet-docx = { path = "../stet-docx" }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html", "simd"] }
 winit = "0.30"
-wgpu = "30"
+wgpu = "31"
 glyphon = "0.12"
 pollster = "1"
 bytemuck = { version = "1", features = ["derive"] }
-resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
+resvg = { version = "0.50", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 directories = "6"
 serde = { version = "1", features = ["derive"] }
@@ -38,7 +38,7 @@ stet-youtube = { path = "../stet-youtube", optional = true }
 # iOS has its own in `src/ios.rs`.
 [target.'cfg(not(target_os = "ios"))'.dependencies]
 arboard = { version = "3", default-features = false, features = ["image-data"] }
-rfd = { version = "0.17", default-features = false, features = ["xdg-portal", "pollster"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "pollster"] }
 open = "5"
 
 [target.'cfg(target_os = "ios")'.dependencies]
@@ -47,7 +47,7 @@ objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSGeomet
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-muda = { version = "0.21", default-features = false }
+muda = { version = "0.22", default-features = false }
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSArray", "NSString", "NSURL"] }
 
