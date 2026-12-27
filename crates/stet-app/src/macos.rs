@@ -287,7 +287,9 @@ pub fn menu_bar(editor: &Editor, chosen: impl Fn(String) + Send + Sync + 'static
     menu.init_for_nsapp();
     window.set_as_windows_menu_for_nsapp();
     help.set_as_help_menu_for_nsapp();
-    muda::MenuEvent::set_event_handler(Some(move |event: muda::MenuEvent| chosen(event.id.0)));
+    muda::MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: muda::MenuEvent| {
+        chosen(event.id.0)
+    })));
     // Kept for as long as the app runs.
     std::mem::forget(menu);
     Some(())
