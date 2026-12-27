@@ -12,7 +12,8 @@ Thanks for helping improve Stet.
 ## Development setup
 
 Stet requires Rust 1.90 or newer. On Linux, building also needs
-`libxkbcommon-dev` and `libwayland-dev` (or your distribution's equivalents).
+`libxkbcommon-dev`, `libxkbcommon-x11-dev`, `libwayland-dev`, `libx11-xcb-dev`
+and `libfontconfig-dev` (or your distribution's equivalents).
 
 ```console
 git clone https://github.com/ArchAstro/stet.git

@@ -147,7 +147,7 @@ What each editor does **out of the box**, without plugins.
 | | **Stet** | iA Writer | Obsidian | Typora |
 |---|:---:|:---:|:---:|:---:|
 | Open source | ✅ MIT | — | — | — |
-| Native app, not Electron | ✅ Rust + wgpu | ✅ | — | — |
+| Native app, not Electron | ✅ Rust + gpui | ✅ | — | — |
 | Vim: registers, macros, block visual, `:s` | ✅ | — | ◐ vim mode | — |
 | Review suggestions to accept or reject | ✅ | — | — | — |
 | Assistants edit the live document without moving your cursor | ✅ | — | — | — |
@@ -686,7 +686,7 @@ line_height = 1.55
 line_width = 72        # characters
 prose_font = ["iA Writer Quattro S", "monospace"]
 mono_font = ["iA Writer Mono S", "monospace"]
-ui_font = ["system-ui"]
+ui_font = ["Inter", "system-ui"]
 visual_line_motion = true
 regex_search = true
 highlight = true
@@ -726,7 +726,7 @@ again.
 | Crate | Owns | Platform code |
 |---|---|---|
 | `crates/stet-core` | buffer + undo, vim and standard keys, markdown analysis, syntax highlighting, suggestions, links, tabs, menu and file-browser state, themes, config, file I/O, crash recovery | none |
-| `crates/stet-app` | window (`winit`), renderer (`wgpu` + `glyphon`), text layout, fonts, images, clipboard, dialogs | all of it |
+| `crates/stet-app` | window and renderer (`gpui` on desktops, `winit` + `wgpu` on iOS), text layout, fonts, images, clipboard, dialogs | all of it |
 
 The core takes `KeyEvent`s, text and mouse positions, and emits `Effect`s for
 what only a shell can do (display-line motion, dialogs, opening URLs, quitting).

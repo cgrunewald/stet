@@ -6,8 +6,8 @@
 //! can be drawn wins. [`RENDERERS`] lists them, richest first: a new kind
 //! of output is a new entry there.
 
+use super::linear;
 use super::{Layer, Metrics, Quad, Shown, TextItem, View};
-use crate::gpu::linear;
 use crate::images;
 use crate::text::{Face, color};
 use serde_json::Value;

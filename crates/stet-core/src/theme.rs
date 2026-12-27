@@ -121,15 +121,18 @@ const BUILTIN: &[(&str, &str, Palette)] = &[
 ];
 
 /// Stet's own themes, listed before the ArchDev catalog: warm paper with a
-/// proofreader's vermilion for the cursor, and its ink-dark counterpart.
+/// proofreader's vermilion for the cursor, and its ink-dark counterpart. The
+/// colors are the Solander brand guide's; `blue` holds the vermilion, since
+/// that is the token the cursor and the selection are made from, and `red` is
+/// a madder kept well away from it.
 #[rustfmt::skip]
 const BRAND: &[(&str, &str, Palette)] = &[
     ("stet", "Stet", Palette::from_hex([
-        0x9a4f2b, 0xb8503f, 0xbf3989, 0x7a4fcf, 0xc8321f, 0xa8321f, 0x9a4a12, 0x8a6300, 0x2f7d3a, 0x1b7c83, 0x0e7490, 0x1f5fae, 0xd9432f, 0x6639ba,
-        0x1b1e27, 0x4b4f5a, 0x5f636e, 0x7c8089, 0x8d9098, 0x9a9ca3, 0xb9b6ae, 0xd9d4c9, 0xebe6db, 0xfbf7f0, 0xf5f0e6, 0xeee8dc])),
+        0x9a4f2b, 0xb8503f, 0xbf3989, 0x7a4fcf, 0xa8283c, 0xa8321f, 0x9a4a12, 0x8a6300, 0x2f7d3a, 0x1b7c83, 0x0e7490, 0x1f5fae, 0xd9432f, 0x6639ba,
+        0x1b1e27, 0x4b4f5a, 0x5f636e, 0x7c8089, 0x8d9098, 0x9a9ca3, 0xb9b6ae, 0xd8d1c5, 0xebe6db, 0xfbf7f0, 0xf5f0e6, 0xeee8dc])),
     ("stet-ink", "Stet Ink", Palette::from_hex([
-        0xf1d5c8, 0xeba99b, 0xe8a3c8, 0xb9a3f0, 0xef6f5e, 0xe5857a, 0xf0a070, 0xe6c77a, 0x9fcf8a, 0x86cfc0, 0x8fd3e0, 0x7fb4e8, 0xef6a55, 0xb4b9f5,
-        0xf3eee4, 0xcfcabf, 0xb4afa5, 0x918d86, 0x7d7a75, 0x67656a, 0x4a4b57, 0x343645, 0x262836, 0x12151f, 0x0d1018, 0x090b11])),
+        0xf1d5c8, 0xeba99b, 0xe8a3c8, 0xb9a3f0, 0xe58391, 0xe5857a, 0xf0a070, 0xe6c77a, 0x9fcf8a, 0x86cfc0, 0x8fd3e0, 0x7fb4e8, 0xef6a55, 0xb4b9f5,
+        0xf3eee4, 0xcfcabf, 0xb4afa5, 0x918d86, 0x7d7a75, 0x67656a, 0x4a4b57, 0x3a4052, 0x262836, 0x12151f, 0x0d1018, 0x090b11])),
 ];
 
 pub const DEFAULT_THEME: &str = "stet";
@@ -190,6 +193,45 @@ impl Theme {
     pub fn is_light(&self) -> bool {
         self.palette.base.luminance() > 0.5
     }
+}
+
+/// What the house themes do differently: vermilion marks where you are and
+/// nothing else, and the page around it is ink. Links, code and list markers
+/// are told apart by shade, not hue. Only code blocks keep other colors.
+///
+/// A role whose palette token a user's theme has changed is left as derived.
+fn house(colors: &mut EditorColors, p: &Palette, own: &Palette) {
+    use crate::markdown::syntax::*;
+    let ink = if p.base.luminance() > 0.5 {
+        Rgb(0x3b, 0x47, 0x66)
+    } else {
+        Rgb(0xb7, 0xc0, 0xd8)
+    };
+    let shade = |color: Rgb, background: Rgb| readable(color, background, p.text, 4.5);
+    if p.sky == own.sky {
+        colors.link = shade(ink, p.base);
+    }
+    if p.mauve == own.mauve {
+        colors.code = shade(p.subtext1, p.base);
+        colors.list_marker = shade(p.subtext0, p.base);
+    }
+    if p.peach == own.peach {
+        colors.math = shade(ink, p.base);
+    }
+    if p.blue == own.blue {
+        colors.syntax[FUNCTION as usize] = shade(p.sapphire, p.mantle);
+    }
+    if p.red == own.red {
+        colors.syntax[TAG as usize] = shade(p.sapphire, p.mantle);
+    }
+    if p.maroon == own.maroon {
+        colors.syntax[VARIABLE as usize] = shade(p.subtext1, p.mantle);
+    }
+}
+
+/// The house theme's palette, if `name` is one.
+fn house_palette(name: &str) -> Option<&'static Palette> {
+    BRAND.iter().find(|(own, ..)| *own == name).map(|(.., palette)| palette)
 }
 
 /// Nudges an accent toward the text color until it reads on the background.
@@ -283,7 +325,13 @@ impl Default for Themes {
             themes: BRAND
                 .iter()
                 .chain(BUILTIN)
-                .map(|(name, label, palette)| Theme::new(name, label, *palette))
+                .map(|(name, label, palette)| {
+                    let mut theme = Theme::new(name, label, *palette);
+                    if let Some(own) = house_palette(name) {
+                        house(&mut theme.colors, palette, own);
+                    }
+                    theme
+                })
                 .collect(),
         }
     }
@@ -325,6 +373,9 @@ impl Themes {
             }
         }
         let mut theme = Theme::new(name, file.label.as_deref().unwrap_or(name), palette);
+        if let Some(own) = house_palette(base) {
+            house(&mut theme.colors, &palette, own);
+        }
         for (role, value) in &file.editor {
             let value = color(role, value)?;
             let c = &mut theme.colors;
@@ -429,6 +480,55 @@ mod tests {
             }
             assert!(c.text.contrast(c.selection) >= 4.5, "{} selection", theme.name);
         }
+    }
+
+    #[test]
+    fn house_themes_follow_the_brand_guide() {
+        let hex = |s: &str| Rgb::parse(s).unwrap();
+        // Hue and strength, so that a paler or darker vermilion still counts.
+        let near = |a: Rgb, b: Rgb| {
+            let d = |x: u8, y: u8| (x as f32 - y as f32).powi(2);
+            (d(a.0, b.0) + d(a.1, b.1) + d(a.2, b.2)).sqrt() < 48.0
+        };
+        let themes = Themes::default();
+        for (name, paper, ink, vermilion, rule) in [
+            ("stet", "#fbf7f0", "#1b1e27", "#d9432f", "#d8d1c5"),
+            ("stet-ink", "#12151f", "#f3eee4", "#ef6a55", "#3a4052"),
+        ] {
+            let c = &themes.get(name).unwrap().colors;
+            assert_eq!(
+                [c.background, c.text, c.cursor, c.rule],
+                [paper, ink, vermilion, rule].map(hex),
+                "{name}"
+            );
+            let marks = [
+                c.link,
+                c.code,
+                c.list_marker,
+                c.math,
+                c.heading,
+                c.insert,
+                c.delete,
+                c.error,
+                c.status,
+            ];
+            for color in marks.iter().chain(&c.syntax) {
+                assert!(!near(*color, c.cursor), "{name}: {color:?} reads as the accent");
+            }
+        }
+    }
+
+    #[test]
+    fn a_theme_made_from_a_house_theme_keeps_its_ways() {
+        let mut themes = Themes::default();
+        themes.load_toml("plain", "label = \"Plain\"").unwrap();
+        themes
+            .load_toml("sea", "[palette]\nsky = \"#0e7490\"\nmauve = \"#7a4f00\"")
+            .unwrap();
+        let of = |name: &str| themes.get(name).unwrap().colors;
+        assert_eq!(of("plain"), of("stet"));
+        assert_eq!(of("sea").code, Rgb(0x7a, 0x4f, 0x00), "a color the theme sets is used");
+        assert_eq!(of("sea").math, of("stet").math);
     }
 
     #[test]

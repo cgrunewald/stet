@@ -5,7 +5,6 @@ mod folds;
 pub(crate) mod outputs;
 mod refs;
 
-use crate::gpu::linear;
 use crate::images::{self, Decoded, Images};
 use crate::motion::{self, Tween};
 use crate::retouch::{self, Button, Retouch, Tool};
@@ -32,7 +31,7 @@ pub struct TextItem {
     pub top: f32,
     /// Clip rectangle: left, top, right, bottom.
     pub clip: [f32; 4],
-    pub color: glyphon::Color,
+    pub color: cosmic_text::Color,
 }
 
 /// Drawn in order: back quads, images, text, front quads.
@@ -48,10 +47,24 @@ pub struct Layer {
 
 #[derive(Default)]
 pub struct Frame {
-    pub clear: wgpu::Color,
+    /// What the window is filled with first, as linear floats.
+    pub clear: [f32; 4],
     pub base: Layer,
     /// The menu, above everything else.
     pub over: Layer,
+}
+
+/// sRGB bytes to linear floats, which is what the renderers blend.
+pub fn linear(rgb: Rgb, alpha: f32) -> [f32; 4] {
+    let channel = |c: u8| {
+        let c = c as f32 / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    [channel(rgb.0), channel(rgb.1), channel(rgb.2), alpha]
 }
 
 /// Something clickable outside the text.
@@ -1166,6 +1179,12 @@ impl View {
         ready
     }
 
+    /// Bottom-left of the text cursor in the last frame, if it was on screen.
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
+    pub fn cursor_point(&self) -> Option<(f32, f32)> {
+        self.cursor_point
+    }
+
     /// Something is in motion: the next frame differs without any input.
     pub fn animating(&self) -> bool {
         let now = Instant::now();
@@ -1219,7 +1238,7 @@ impl View {
                 text.clip[3] + dy,
             ];
             let ink = text.color;
-            text.color = glyphon::Color::rgba(ink.r(), ink.g(), ink.b(), (ink.a() as f32 * opacity).round() as u8);
+            text.color = cosmic_text::Color::rgba(ink.r(), ink.g(), ink.b(), (ink.a() as f32 * opacity).round() as u8);
         }
         for (rect, _) in &mut self.targets[mark.targets..] {
             rect[0] += dx;
@@ -1257,14 +1276,8 @@ impl View {
         if self.retouch.as_ref().is_some_and(|retouch| retouch.gone(self.now)) {
             self.retouch = None;
         }
-        let background = linear(ed.theme.colors.background, 1.0);
         let mut frame = Frame {
-            clear: wgpu::Color {
-                r: background[0] as f64,
-                g: background[1] as f64,
-                b: background[2] as f64,
-                a: 1.0,
-            },
+            clear: linear(ed.theme.colors.background, 1.0),
             ..Frame::default()
         };
         self.cursor_point = None;

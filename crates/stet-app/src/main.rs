@@ -7,6 +7,7 @@ mod ctl;
 mod data;
 mod docx;
 mod gdoc;
+#[cfg(target_os = "ios")]
 mod gpu;
 mod images;
 #[cfg(target_os = "ios")]
@@ -16,11 +17,16 @@ mod ipynb;
 mod macos;
 mod motion;
 mod notebook;
+#[cfg(not(target_os = "ios"))]
+mod paint;
 mod platform;
 #[cfg(feature = "substack")]
 mod publish;
 mod retouch;
 mod session;
+#[cfg_attr(target_os = "ios", path = "phone.rs")]
+#[cfg_attr(not(target_os = "ios"), path = "desktop.rs")]
+mod shell;
 mod text;
 mod view;
 #[cfg(feature = "youtube")]
@@ -297,7 +303,7 @@ fn main() {
         return;
     }
     if args.screenshot.is_some() {
-        if let Err(err) = app::screenshot(&args) {
+        if let Err(err) = shell::screenshot(&args) {
             eprintln!("stet: {err}");
             std::process::exit(1);
         }
@@ -323,7 +329,7 @@ fn main() {
     if !own_process && cfg!(not(target_os = "ios")) && detach() {
         return;
     }
-    if let Err(err) = app::run(args) {
+    if let Err(err) = shell::run(args) {
         eprintln!("stet: {err}");
         std::process::exit(1);
     }

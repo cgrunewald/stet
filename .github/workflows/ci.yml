@@ -29,7 +29,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install --yes libxkbcommon-dev libwayland-dev
+          sudo apt-get install --yes libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev
       - run: cargo test --locked --all-targets --all-features
       # The editor never opens a window in tests, so this is the one place the
       # binary itself is run.
@@ -47,7 +47,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install --yes libxkbcommon-dev libwayland-dev
+          sudo apt-get install --yes libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo doc --locked --no-deps --all-features
@@ -67,7 +67,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install --yes libxkbcommon-dev libwayland-dev
+          sudo apt-get install --yes libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
   # Incremental markdown analysis must equal a full parse after any edit.

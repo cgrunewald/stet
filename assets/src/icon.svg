@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Stet's icon: the Solander brand guide's direction A, on its 1024 grid.
+     The s is Newsreader's (Production Type, SIL Open Font License), as an
+     outline so that drawing it needs no font. After a change:
+     rsvg-convert -w 1024 -h 1024 assets/src/icon.svg -o assets/icon.png -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="Stet">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#262c3f"/>
+      <stop offset="1" stop-color="#11141c"/>
+    </linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="125%" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#000000" flood-opacity="0.3"/>
+    </filter>
+  </defs>
+  <!-- The shadow has a shape of its own: a filter would band the gradient. -->
+  <rect x="102" y="102" width="820" height="820" rx="184" filter="url(#shadow)"/>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#tile)"/>
+  <rect x="101" y="101" width="822" height="822" rx="185" fill="none" stroke="#ffffff" stroke-opacity="0.12" stroke-width="2"/>
+  <path fill="#f3eee4" d="M525.3 256.6Q551.7 256.6 572.3 261.4Q592.9 266.2 617.3 277.7L624.3 377.1H605.4L560 276.2L590 310.7Q573.6 297.4 558.7 291.2Q543.7 285 525.8 285Q494.6 285 477.1 298Q459.6 311.1 459.6 335Q459.6 352.7 468.9 364.9Q478.2 377.1 496.7 386.9Q515.3 396.8 542.8 407.6Q563.5 415.6 580.6 425.8Q597.7 436 610 449.5Q622.4 462.9 629.2 480.6Q636 498.3 636 521.7Q636 558 617.5 583.5Q599.1 609 567.5 622.3Q536 635.6 496.1 635.6Q469.2 635.6 447.4 631.3Q425.5 627 405.5 618.1L388 513.2H407.7L466.5 621.2L420.3 590.8Q434.7 597.8 445.9 601.6Q457.1 605.4 467.2 606.8Q477.3 608.2 487.6 608.2Q524.5 608.2 547.4 592.7Q570.4 577.3 570.4 546.3Q570.4 530.9 563.7 519.9Q557 509 544.7 500.5Q532.4 492 515.8 484.4Q499.3 476.9 479.7 468.9Q453.6 458 435.3 443.7Q417 429.4 407.4 409.1Q397.7 388.7 397.7 360.8Q397.7 327.6 414.8 304.4Q431.9 281.2 460.9 268.9Q489.9 256.6 525.3 256.6Z"/>
+  <circle cx="330.7" cy="751.0" r="29.7" fill="#ef6a55"/>
+  <circle cx="421.4" cy="751.0" r="29.7" fill="#ef6a55"/>
+  <circle cx="512.0" cy="751.0" r="29.7" fill="#ef6a55"/>
+  <circle cx="602.6" cy="751.0" r="29.7" fill="#ef6a55"/>
+  <circle cx="693.3" cy="751.0" r="29.7" fill="#ef6a55"/>
+</svg>

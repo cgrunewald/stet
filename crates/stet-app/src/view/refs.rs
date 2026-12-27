@@ -4,10 +4,10 @@
 //! line on a click. A ```` ```chart ```` fence is drawn as a chart of the
 //! refs it names, with no kernel.
 
+use super::linear;
 use super::outputs::{Block, Cx, Row};
 use super::{Layer, Metrics, Quad, Target, TextItem, View};
 use crate::data::{self, Look};
-use crate::gpu::linear;
 use crate::text::{Face, color};
 use serde_json::Value;
 use std::ops::Range;

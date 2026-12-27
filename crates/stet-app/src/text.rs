@@ -2,8 +2,7 @@
 //! shaped, wrapped `LineLayout` with enough geometry to place cursors,
 //! selections and decorations.
 
-use glyphon::cosmic_text::{Align, Wrap};
-use glyphon::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Style, SwashCache, Weight};
+use cosmic_text::{Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Style, SwashCache, Weight, Wrap};
 use std::ops::Range;
 use std::path::PathBuf;
 use stet_core::Config;
