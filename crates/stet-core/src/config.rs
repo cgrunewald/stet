@@ -101,6 +101,7 @@ impl Default for Config {
             mono_font: fonts(&[
                 "iA Writer Mono S",
                 "iA Writer Mono V",
+                "JetBrains Mono",
                 "SF Mono",
                 "Menlo",
                 "Cascadia Mono",
@@ -115,7 +116,7 @@ impl Default for Config {
             system_clipboard: true,
             images: true,
             remote_images: true,
-            ui_font: fonts(&["system-ui"]),
+            ui_font: fonts(&["Inter", "system-ui"]),
             regex_search: true,
             highlight: true,
             link_completion: true,
