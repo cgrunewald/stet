@@ -252,17 +252,12 @@ const SVG_SCALE: f32 = 2.0;
 fn decode_svg(bytes: &[u8], id: u64) -> Option<Decoded> {
     use resvg::{tiny_skia, usvg};
     // Text in a drawing needs fonts; finding them takes a moment, once.
-    static FONTS: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
-    let fonts = FONTS.get_or_init(|| {
-        let mut fonts = usvg::fontdb::Database::new();
-        fonts.load_system_fonts();
-        std::sync::Arc::new(fonts)
-    });
-    let options = usvg::Options {
-        fontdb: fonts.clone(),
-        ..usvg::Options::default()
+    static FONTS: std::sync::OnceLock<usvg::FontdbResolver> = std::sync::OnceLock::new();
+    let resolvers = usvg::Resolvers {
+        font: FONTS.get_or_init(usvg::FontdbResolver::system),
+        ..usvg::Resolvers::default()
     };
-    let tree = usvg::Tree::from_data(bytes, &options).ok()?;
+    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default(), &resolvers).ok()?;
     let size = tree.size();
     // A drawing too big to draw at twice its size is drawn at its own.
     let scale = if size.width().max(size.height()) * SVG_SCALE > MAX_SIDE as f32 {
