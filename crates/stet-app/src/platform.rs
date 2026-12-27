@@ -93,7 +93,7 @@ pub fn open_url(target: &str) -> Result<(), String> {
     open::that_detached(target).map_err(|err| err.to_string())
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(target_os = "ios", allow(dead_code))]
 pub enum Unsaved {
     Save,
@@ -102,55 +102,66 @@ pub enum Unsaved {
 }
 
 #[cfg(not(target_os = "ios"))]
-mod dialogs {
-    use super::Unsaved;
-    use std::path::PathBuf;
+pub fn unsaved_text(name: &str) -> String {
+    format!("Save changes to {name} before closing?")
+}
 
-    pub fn pick_file() -> Option<PathBuf> {
-        rfd::FileDialog::new()
-            .add_filter("Markdown", &["md", "markdown", "mdown", "txt"])
-            .add_filter("All files", &["*"])
-            .pick_file()
-    }
+#[cfg(not(target_os = "ios"))]
+pub fn overwrite_text(name: &str) -> String {
+    format!("{name} was changed by something else since you opened it. Save your version over it?")
+}
 
-    pub fn pick_folder() -> Option<PathBuf> {
-        rfd::FileDialog::new().pick_folder()
-    }
-
-    pub fn pick_save(name: &str) -> Option<PathBuf> {
-        rfd::FileDialog::new()
-            .set_file_name(if name == "Untitled" { "Untitled.md" } else { name })
-            .save_file()
-    }
-
-    pub fn confirm_unsaved(name: &str) -> Unsaved {
-        let answer = rfd::MessageDialog::new()
-            .set_level(rfd::MessageLevel::Warning)
-            .set_title("Unsaved changes")
-            .set_description(format!("Save changes to {name} before closing?"))
-            .set_buttons(rfd::MessageButtons::YesNoCancel)
-            .show();
-        match answer {
-            rfd::MessageDialogResult::Yes => Unsaved::Save,
-            rfd::MessageDialogResult::No => Unsaved::Discard,
-            _ => Unsaved::Cancel,
+/// Asks with the system's dialog, without holding the window up meanwhile.
+/// Call on the main thread.
+#[cfg(not(target_os = "ios"))]
+pub fn ask(ask: &crate::app::Ask) -> std::pin::Pin<Box<dyn Future<Output = crate::app::Answer>>> {
+    use crate::app::{Answer, Ask};
+    use rfd::{AsyncFileDialog, AsyncMessageDialog, FileHandle, MessageButtons, MessageDialogResult, MessageLevel};
+    let path = |file: Option<FileHandle>| Answer::Path(file.map(|file| file.path().to_path_buf()));
+    match ask {
+        Ask::Open => {
+            let dialog = AsyncFileDialog::new()
+                .add_filter("Markdown", &["md", "markdown", "mdown", "txt"])
+                .add_filter("All files", &["*"])
+                .pick_file();
+            Box::pin(async move { path(dialog.await) })
         }
-    }
-
-    /// True if the user would write over a file that changed on disk.
-    pub fn confirm_overwrite(name: &str) -> bool {
-        let answer = rfd::MessageDialog::new()
-            .set_level(rfd::MessageLevel::Warning)
-            .set_title("File changed on disk")
-            .set_description(format!(
-                "{name} was changed by something else since you opened it. Save your version over it?"
-            ))
-            .set_buttons(rfd::MessageButtons::OkCancelCustom(
-                "Save Over It".into(),
-                "Cancel".into(),
-            ))
-            .show();
-        answer == rfd::MessageDialogResult::Custom("Save Over It".into())
+        Ask::Folder => {
+            let dialog = AsyncFileDialog::new().pick_folder();
+            Box::pin(async move { path(dialog.await) })
+        }
+        Ask::SaveAs { name, .. } => {
+            let dialog = AsyncFileDialog::new()
+                .set_file_name(if name == "Untitled" { "Untitled.md" } else { name })
+                .save_file();
+            Box::pin(async move { path(dialog.await) })
+        }
+        Ask::Unsaved { name, .. } => {
+            let dialog = AsyncMessageDialog::new()
+                .set_level(MessageLevel::Warning)
+                .set_title("Unsaved changes")
+                .set_description(unsaved_text(name))
+                .set_buttons(MessageButtons::YesNoCancel)
+                .show();
+            Box::pin(async move {
+                Answer::Unsaved(match dialog.await {
+                    MessageDialogResult::Yes => Unsaved::Save,
+                    MessageDialogResult::No => Unsaved::Discard,
+                    _ => Unsaved::Cancel,
+                })
+            })
+        }
+        // True if the writer would write over a file that changed on disk.
+        Ask::Overwrite { name, .. } => {
+            let yes = "Save Over It";
+            let dialog = AsyncMessageDialog::new()
+                .set_level(MessageLevel::Warning)
+                .set_title("File changed on disk")
+                .set_description(overwrite_text(name))
+                .set_buttons(MessageButtons::OkCancelCustom(yes.into(), "Cancel".into()))
+                .show();
+            Box::pin(async move { Answer::Overwrite(dialog.await == MessageDialogResult::Custom(yes.into())) })
+        }
     }
 }
 
@@ -189,8 +200,7 @@ mod dialogs {
     }
 }
 
-#[cfg(not(target_os = "ios"))]
-pub use dialogs::pick_folder;
+#[cfg(target_os = "ios")]
 pub use dialogs::{confirm_overwrite, confirm_unsaved, pick_file, pick_save};
 
 /// Downloaded images are kept here between runs.

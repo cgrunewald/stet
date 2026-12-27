@@ -318,7 +318,7 @@ impl Mark {
             Shape::Text(at, text) => {
                 let mut buffer = crate::text::shape_label(fonts, text, self.size);
                 let (left, top) = (at.0.round() as i32, at.1.round() as i32);
-                let ink = glyphon::Color::rgb(self.color[0], self.color[1], self.color[2]);
+                let ink = cosmic_text::Color::rgb(self.color[0], self.color[1], self.color[2]);
                 let (width, height) = (picture.width() as i32, picture.height() as i32);
                 buffer.draw(&mut fonts.system, &mut fonts.swash, ink, |x, y, w, h, color| {
                     for py in (top + y).max(0)..(top + y + h as i32).min(height) {

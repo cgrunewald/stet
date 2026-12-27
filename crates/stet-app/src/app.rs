@@ -1,25 +1,22 @@
-//! The window: winit events in, frames out. Also the off-screen screenshot
-//! and benchmark entry points, which reuse the same session and renderer.
+//! The running app: what input does to the session, the requests it answers,
+//! and what is asked on the way out. The window itself is the shell's: gpui on
+//! a desktop (`desktop.rs`), winit on a phone (`phone.rs`). Also the
+//! off-screen screenshot and benchmark entry points.
 
-use crate::gpu::Gpu;
 use crate::images::Images;
 use crate::platform::{self, Unsaved};
 use crate::session::Session;
+use crate::shell::{Host, Proxy};
 use crate::text::Fonts;
 use crate::view::{Target, View};
 use crate::{Args, build_editor, no_wake};
-use std::path::Path;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use stet_core::editor::{Fold, Message, PaletteKind};
 use stet_core::input::parse_keys;
 use stet_core::{Effect, Key, KeyEvent, Mode, Mods};
-use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition};
-use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
-use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 /// Unsaved text is snapshotted this long after the last keystroke.
 const RECOVERY_DELAY: Duration = Duration::from_millis(800);
@@ -32,7 +29,7 @@ const DOUBLE: Duration = Duration::from_millis(450);
 const REPEAT: (Duration, Duration) = (Duration::from_millis(400), Duration::from_millis(40));
 
 #[derive(Debug)]
-enum Wake {
+pub enum Wake {
     /// An image finished decoding.
     Redraw,
     /// A line from `--drive`: scripted input for end-to-end checks.
@@ -71,6 +68,54 @@ enum Wake {
     Arrived,
 }
 
+/// What the shell has to ask the writer. A desktop asks with a dialog and
+/// answers later; until then nothing else gets through.
+#[derive(Clone, Debug)]
+pub enum Ask {
+    Open,
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
+    Folder,
+    /// Where to save the document called `name`, and what was waiting on it.
+    SaveAs {
+        name: String,
+        then: Option<Leaving>,
+    },
+    /// Save the document called `name` before it goes?
+    Unsaved {
+        name: String,
+        then: Leaving,
+    },
+    /// Save over a file that something else changed?
+    Overwrite {
+        name: String,
+        then: Leaving,
+    },
+}
+
+pub enum Answer {
+    Path(Option<PathBuf>),
+    Unsaved(Unsaved),
+    Overwrite(bool),
+}
+
+/// What closes once the document in front may go.
+#[derive(Clone, Debug)]
+pub enum Leaving {
+    Tab,
+    /// The app, after these tabs, which have unsaved work, are asked about.
+    All(VecDeque<usize>),
+}
+
+/// How far along a touch is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Touch {
+    Started,
+    Moved,
+    Ended,
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    Cancelled,
+}
+
 /// A finger on the screen.
 struct Finger {
     id: u64,
@@ -96,30 +141,27 @@ enum Doing {
     Spent,
 }
 
-struct Running {
-    session: Session,
-    gpu: Gpu,
-    surface: wgpu::Surface<'static>,
-    surface_config: wgpu::SurfaceConfiguration,
-    instance: wgpu::Instance,
-    mods: ModifiersState,
-    mouse: (f32, f32),
+pub struct Running {
+    pub session: Session,
+    pub mods: Mods,
+    pub mouse: (f32, f32),
     /// Where the view's top-left corner is in the window. Not the window's
     /// own on a phone, where the view keeps clear of the screen's edges.
-    origin: (f32, f32),
+    pub origin: (f32, f32),
     finger: Option<Finger>,
     /// When the finger that is down will have been held long enough.
     hold_due: Option<Instant>,
     /// The page still moving after a flick: pixels a second, and as of when.
     glide: Option<(f32, Instant)>,
     /// How much of a pinch has not yet become a step of zoom.
+    #[cfg(target_os = "ios")]
     pinch: f64,
     /// The writer tapped into the text, and has not sent the on-screen
     /// keyboard away since.
-    keyboard_wanted: bool,
+    pub keyboard_wanted: bool,
     /// A key held down on an attached keyboard, and when it next repeats.
     #[cfg(target_os = "ios")]
-    held_key: Option<(KeyEvent, Instant)>,
+    pub held_key: Option<(KeyEvent, Instant)>,
     /// The document last noted as the one to come back to.
     #[cfg(target_os = "ios")]
     opened: Option<std::path::PathBuf>,
@@ -128,26 +170,34 @@ struct Running {
     splitting: bool,
     last_click: Option<(Instant, (f32, f32), u8)>,
     title: String,
-    ime_allowed: bool,
+    pub ime_allowed: bool,
     recovery_due: Option<Instant>,
-    drawn: bool,
+    pub drawn: bool,
     /// This process answers later `stet` launches.
-    listening: bool,
+    pub listening: bool,
+    /// Effects still to be carried out: they wait while something is asked.
+    queue: VecDeque<Effect>,
+    /// A question is on screen, and not yet answered.
+    pub asking: bool,
+    /// The app is on its way out; nothing more is written down.
+    quitting: bool,
     /// Assistants blocked in `stet ctl wait`, oldest first.
-    waiters: std::collections::VecDeque<Waiter>,
+    waiters: VecDeque<Waiter>,
     /// Messages sent while the assistant was busy with an earlier one.
-    outbox: std::collections::VecDeque<String>,
+    outbox: VecDeque<String>,
     /// The assistant took a message and has not come back for another yet.
     working: Option<(String, Instant)>,
-    // Dropped last, after the surface that points into it.
-    window: Arc<Window>,
+    // Dropped last: on a phone the surface points into the window.
+    pub host: Host,
 }
 
 /// What can be made ready while the OS is still creating the window.
 pub struct Prepared {
-    editor: stet_core::Editor,
+    pub editor: stet_core::Editor,
     fonts: std::thread::JoinHandle<Fonts>,
     touch: bool,
+    /// Zoom, window size and the rest, as last left.
+    pub state: platform::State,
 }
 
 /// Reads the config and document, and starts loading fonts on another
@@ -205,6 +255,7 @@ pub fn prepare(args: &Args) -> Prepared {
         editor,
         fonts,
         touch: args.touch || cfg!(target_os = "ios"),
+        state: platform::State::load(),
     }
 }
 
@@ -217,47 +268,15 @@ struct Waiter {
 /// An assistant that took a message and never returned is forgotten.
 const WORKING_LIMIT: Duration = Duration::from_secs(30 * 60);
 
-struct App {
-    /// Events that arrived before the window existed.
-    early: Vec<Wake>,
-    listening: bool,
-    prepared: Option<Prepared>,
-    proxy: EventLoopProxy<Wake>,
-    running: Option<Running>,
-    error: Option<String>,
-}
-
-pub fn run(args: Args) -> Result<(), String> {
-    let prepared = prepare(&args);
-    let mut builder = EventLoop::<Wake>::with_user_event();
-    #[cfg(target_os = "macos")]
-    {
-        // stet brings its own menu bar.
-        use winit::platform::macos::EventLoopBuilderExtMacOS;
-        builder.with_default_menu(false);
-    }
-    let event_loop = builder.build().map_err(|err| err.to_string())?;
-    event_loop.set_control_flow(ControlFlow::Wait);
-    let proxy = event_loop.create_proxy();
-    #[cfg(target_os = "macos")]
-    let _menu = {
-        let to_loop = proxy.clone();
-        crate::macos::install(move |event| {
-            let _ = to_loop.send_event(match event {
-                crate::macos::AppEvent::Open(files) => Wake::Opened(files),
-                crate::macos::AppEvent::Quit => Wake::QuitRequested,
-            });
-        });
-        let to_loop = proxy.clone();
-        crate::macos::menu_bar(&prepared.editor, move |action| {
-            let _ = to_loop.send_event(Wake::Menu(action));
-        })
-    };
+/// Starts the threads that feed the window from outside: scripted input, and
+/// requests from `stet ctl` and later launches. True if this process is the
+/// one that answers those.
+pub fn feeds(args: &Args, proxy: &Proxy) -> bool {
     if args.drive {
         let proxy = proxy.clone();
         std::thread::spawn(move || {
             for line in std::io::stdin().lines().map_while(Result::ok) {
-                if proxy.send_event(Wake::Drive(line)).is_err() {
+                if !proxy.send(Wake::Drive(line)) {
                     break;
                 }
             }
@@ -270,82 +289,35 @@ pub fn run(args: Args) -> Result<(), String> {
             for line in lines.lines() {
                 if let Some(pause) = line.strip_prefix("wait ") {
                     std::thread::sleep(Duration::from_millis(pause.trim().parse().unwrap_or(0)));
-                } else if proxy.send_event(Wake::Drive(line.to_string())).is_err() {
+                } else if !proxy.send(Wake::Drive(line.to_string())) {
                     break;
                 }
             }
         });
     }
-    let listening = !args.new_window && {
-        let proxy = proxy.clone();
-        let next_id = std::sync::atomic::AtomicU64::new(1);
-        platform::listen(move |request, alive| {
-            let id = next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let (reply, answer) = std::sync::mpsc::channel();
-            if proxy.send_event(Wake::Request(id, request, reply)).is_err() {
-                return r#"{"ok":false,"error":"stet is closing"}"#.to_string();
-            }
-            // Most requests are answered at once; an assistant waiting for a
-            // message is answered when the writer sends one.
-            loop {
-                match answer.recv_timeout(Duration::from_millis(400)) {
-                    Ok(reply) => return reply,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) if alive() => {}
-                    Err(_) => {
-                        let _ = proxy.send_event(Wake::Gone(id));
-                        return String::new();
-                    }
+    if args.new_window {
+        return false;
+    }
+    let proxy = proxy.clone();
+    let next_id = std::sync::atomic::AtomicU64::new(1);
+    platform::listen(move |request, alive| {
+        let id = next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (reply, answer) = std::sync::mpsc::channel();
+        if !proxy.send(Wake::Request(id, request, reply)) {
+            return r#"{"ok":false,"error":"stet is closing"}"#.to_string();
+        }
+        // Most requests are answered at once; an assistant waiting for a
+        // message is answered when the writer sends one.
+        loop {
+            match answer.recv_timeout(Duration::from_millis(400)) {
+                Ok(reply) => return reply,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if alive() => {}
+                Err(_) => {
+                    proxy.send(Wake::Gone(id));
+                    return String::new();
                 }
             }
-        })
-    };
-    let mut app = App {
-        early: Vec::new(),
-        listening,
-        prepared: Some(prepared),
-        proxy,
-        running: None,
-        error: None,
-    };
-    event_loop.run_app(&mut app).map_err(|err| err.to_string())?;
-    app.error.map_or(Ok(()), Err)
-}
-
-fn map_key(event: &winit::event::KeyEvent, mods: ModifiersState) -> Option<KeyEvent> {
-    let key = match &event.logical_key {
-        WinitKey::Named(named) => match named {
-            NamedKey::Enter => Key::Enter,
-            NamedKey::Escape => Key::Esc,
-            NamedKey::Backspace => Key::Backspace,
-            NamedKey::Delete => Key::Delete,
-            NamedKey::Tab => Key::Tab,
-            NamedKey::ArrowLeft => Key::Left,
-            NamedKey::ArrowRight => Key::Right,
-            NamedKey::ArrowUp => Key::Up,
-            NamedKey::ArrowDown => Key::Down,
-            NamedKey::Home => Key::Home,
-            NamedKey::End => Key::End,
-            NamedKey::PageUp => Key::PageUp,
-            NamedKey::PageDown => Key::PageDown,
-            NamedKey::Space => Key::Char(' '),
-            _ => return None,
-        },
-        // An on-screen keyboard types its Return and Tab keys as text.
-        WinitKey::Character(text) => match text.chars().next()? {
-            '\n' | '\r' => Key::Enter,
-            '\t' => Key::Tab,
-            c => Key::Char(c),
-        },
-        _ => return None,
-    };
-    Some(KeyEvent {
-        key,
-        mods: Mods {
-            ctrl: mods.control_key(),
-            alt: mods.alt_key(),
-            shift: mods.shift_key(),
-            sup: mods.super_key(),
-        },
+        }
     })
 }
 
@@ -354,99 +326,14 @@ fn error(text: String) -> Option<Message> {
 }
 
 impl Running {
-    fn new(event_loop: &ActiveEventLoop, prepared: Prepared, proxy: EventLoopProxy<Wake>) -> Result<Running, String> {
-        crate::timing("event loop ready");
+    /// Puts the prepared document into the window `host` has opened.
+    pub fn new(prepared: Prepared, host: Host, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Running, String> {
         let Prepared {
             mut editor,
             fonts,
             touch,
+            state,
         } = prepared;
-        let state = platform::State::load();
-        let size = state.window.unwrap_or((1040.0, 760.0));
-        let mut attributes = Window::default_attributes().with_title("Stet");
-        // A phone's window is its screen, whatever that is at the moment.
-        if cfg!(not(target_os = "ios")) {
-            attributes = attributes
-                .with_inner_size(LogicalSize::new(
-                    size.0.clamp(360.0, 8000.0),
-                    size.1.clamp(240.0, 8000.0),
-                ))
-                .with_min_inner_size(LogicalSize::new(360.0, 240.0));
-        }
-        #[cfg(target_os = "macos")]
-        {
-            use winit::platform::macos::WindowAttributesExtMacOS;
-            attributes = attributes
-                .with_titlebar_transparent(true)
-                .with_fullsize_content_view(true)
-                .with_title_hidden(true);
-        }
-        let window = Arc::new(event_loop.create_window(attributes).map_err(|err| err.to_string())?);
-        crate::timing("window created");
-        #[cfg(target_os = "ios")]
-        {
-            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            if let Ok(RawWindowHandle::UiKit(handle)) = window.window_handle().map(|handle| handle.as_raw()) {
-                crate::ios::adopt(handle.ui_view.as_ptr());
-            }
-        }
-
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
-            event_loop.owned_display_handle(),
-        )));
-        let surface = instance.create_surface(window.clone()).map_err(|err| err.to_string())?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            compatible_surface: Some(&surface),
-            ..Default::default()
-        }))
-        .map_err(|err| format!("no graphics adapter: {err}"))?;
-        // The usual limits where the adapter has them; where it falls short
-        // of one (a simulated phone does), whatever it has instead.
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-            .or_else(|_| {
-                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                    required_limits: adapter.limits(),
-                    ..Default::default()
-                }))
-            })
-            .map_err(|err| err.to_string())?;
-        let capabilities = surface.get_capabilities(&adapter);
-        let format = capabilities
-            .formats
-            .iter()
-            .copied()
-            .find(wgpu::TextureFormat::is_srgb)
-            .or(capabilities.formats.first().copied())
-            .ok_or("the surface supports no texture formats")?;
-        // Frames are drawn on demand, so nothing is gained by queueing them
-        // behind the display's refresh: show each as soon as it is ready.
-        // Mailbox never tears; macOS composites every window, so immediate
-        // presentation cannot tear there either.
-        let present_mode = if capabilities.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-            wgpu::PresentMode::Mailbox
-        } else if cfg!(target_os = "macos") && capabilities.present_modes.contains(&wgpu::PresentMode::Immediate) {
-            wgpu::PresentMode::Immediate
-        } else {
-            wgpu::PresentMode::AutoVsync
-        };
-        let size = surface_size(&window);
-        let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width: size.width.max(1),
-            height: size.height.max(1),
-            present_mode,
-            alpha_mode: wgpu::CompositeAlphaMode::Auto,
-            view_formats: vec![],
-            desired_maximum_frame_latency: 1,
-            color_space: wgpu::SurfaceColorSpace::Auto,
-        };
-        surface.configure(&device, &surface_config);
-        crate::timing("gpu ready");
-
-        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            let _ = proxy.send_event(Wake::Redraw);
-        });
         let fonts = fonts.join().map_err(|_| "loading fonts failed")?;
         editor.font_families = fonts.families();
         editor.recover_untitled();
@@ -462,25 +349,19 @@ impl Running {
             Images::new(wake.clone(), platform::cache_dir()),
             crate::data::Data::new(wake.clone()),
         );
-        view.scale = window.scale_factor() as f32;
+        view.scale = host.scale();
         view.touch = touch;
         view.zoom = state.zoom.unwrap_or(1.0).clamp(0.5, 4.0);
-        view.titlebar = if cfg!(target_os = "macos") {
-            28.0 * view.scale
-        } else {
-            0.0
-        };
-        (view.width, view.height) = (size.width as f32, size.height as f32);
+        view.titlebar = host.titlebar();
+        (view.width, view.height) = host.size();
         #[cfg(target_os = "macos")]
         {
             view.reduce_motion = crate::macos::reduce_motion();
         }
         #[cfg(target_os = "ios")]
         {
-            use winit::platform::ios::WindowExtIOS;
             view.reduce_motion = crate::ios::reduce_motion();
             view.soft_keyboard = true;
-            window.recognize_pinch_gesture(true);
         }
         let mut running = Running {
             session: Session {
@@ -492,16 +373,13 @@ impl Running {
                 #[cfg(feature = "youtube")]
                 youtube: crate::youtube::Connector::new(wake),
             },
-            gpu: Gpu::new(device, queue, format),
-            surface,
-            surface_config,
-            instance,
-            mods: ModifiersState::empty(),
+            mods: Mods::default(),
             mouse: (0.0, 0.0),
             origin: (0.0, 0.0),
             finger: None,
             hold_due: None,
             glide: None,
+            #[cfg(target_os = "ios")]
             pinch: 0.0,
             keyboard_wanted: false,
             #[cfg(target_os = "ios")]
@@ -516,10 +394,13 @@ impl Running {
             recovery_due: None,
             drawn: false,
             listening: false,
-            waiters: Default::default(),
-            outbox: Default::default(),
+            queue: VecDeque::new(),
+            asking: false,
+            quitting: false,
+            waiters: VecDeque::new(),
+            outbox: VecDeque::new(),
             working: None,
-            window,
+            host,
         };
         crate::timing("renderer built");
         running.layout();
@@ -529,69 +410,165 @@ impl Running {
         Ok(running)
     }
 
-    fn resize(&mut self, width: u32, height: u32) {
-        self.surface_config.width = width.max(1);
-        self.surface_config.height = height.max(1);
-        self.surface.configure(&self.gpu.device, &self.surface_config);
+    /// The window has another size, or another number of pixels to the point.
+    pub fn resized(&mut self) {
         self.layout();
         let view = &mut self.session.view;
-        view.titlebar = if cfg!(target_os = "macos") && self.window.fullscreen().is_none() {
-            28.0 * view.scale
-        } else {
-            0.0
-        };
+        view.titlebar = self.host.titlebar();
         view.follow_cursor(&mut self.session.editor);
-        self.window.request_redraw();
+        self.host.request_redraw();
     }
 
     /// Fits the view to the window: all of it on a desktop; on a phone, the
     /// part clear of the camera, the home indicator and the on-screen
     /// keyboard. Whatever the view lets bleed is drawn in the rest.
-    fn layout(&mut self) {
-        let (width, height) = (self.surface_config.width as f32, self.surface_config.height as f32);
+    pub fn layout(&mut self) {
+        let (width, height) = self.host.size();
         // Left, top, right, bottom.
-        #[cfg_attr(not(target_os = "ios"), allow(unused_mut))]
-        let mut inset = [0.0f32; 4];
+        #[cfg(not(target_os = "ios"))]
+        let inset = [0.0f32; 4];
         #[cfg(target_os = "ios")]
-        {
-            // Here the window's inner area is the part the system keeps clear.
-            if let (Ok(inner), Ok(outer)) = (self.window.inner_position(), self.window.outer_position()) {
-                let safe = self.window.inner_size();
-                let (left, top) = ((inner.x - outer.x) as f32, (inner.y - outer.y) as f32);
-                inset = [
-                    left,
-                    top,
-                    width - left - safe.width as f32,
-                    height - top - safe.height as f32,
-                ]
-                .map(|edge| edge.max(0.0));
-            }
-            let scale = self.window.scale_factor() as f32;
-            let covered = crate::ios::keyboard_overlap(self.ui_view()) * scale;
-            // An attached keyboard leaves only a strip of shortcuts on screen.
-            self.session.view.keyboard = covered > 120.0 * scale;
-            inset[3] = inset[3].max(covered);
-        }
+        let inset = {
+            let (inset, keyboard) = self.host.inset();
+            self.session.view.keyboard = keyboard;
+            inset
+        };
         self.origin = (inset[0], inset[1]);
         let view = &mut self.session.view;
         view.width = (width - inset[0] - inset[2]).max(1.0);
         view.height = (height - inset[1] - inset[3]).max(1.0);
         view.bleed = inset;
-        view.scale = self.window.scale_factor() as f32;
+        view.scale = self.host.scale();
     }
 
-    /// The `UIView` the window draws in.
-    #[cfg(target_os = "ios")]
-    fn ui_view(&self) -> *mut std::ffi::c_void {
-        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        match self.window.window_handle().map(|handle| handle.as_raw()) {
-            Ok(RawWindowHandle::UiKit(handle)) => handle.ui_view.as_ptr(),
-            _ => std::ptr::null_mut(),
+    /// Takes in what came from other threads since the last frame, and hands
+    /// the renderer any new pictures.
+    pub fn begin_frame(&mut self) {
+        self.host.take_pictures(&mut self.session);
+        #[cfg(feature = "substack")]
+        self.session.publish.poll(&mut self.session.editor);
+        #[cfg(feature = "youtube")]
+        self.session.youtube.poll(&mut self.session.editor);
+        self.session.kernels.poll(&mut self.session.editor);
+        if !self.drawn {
+            crate::timing("first redraw requested");
+        }
+        self.glide();
+    }
+
+    /// Whichever of the things waited for have come due.
+    pub fn due(&mut self) {
+        let now = Instant::now();
+        let due = |at: Option<Instant>| at.is_some_and(|at| at <= now);
+        if due(self.recovery_due) {
+            self.recovery_due = None;
+            self.session.editor.autosave_margin();
+            self.session.editor.write_recovery();
+        }
+        if due(self.hold_due) {
+            self.held();
+        }
+        #[cfg(target_os = "ios")]
+        if let Some((key, _)) = self.held_key.filter(|(_, at)| *at <= now) {
+            self.held_key = Some((key, now + REPEAT.1));
+            self.key(key);
+        }
+    }
+
+    /// When `due` next has something to do.
+    pub fn next_due(&self) -> Option<Instant> {
+        #[cfg(target_os = "ios")]
+        let repeat = self.held_key.map(|(_, at)| at);
+        #[cfg(not(target_os = "ios"))]
+        let repeat = None;
+        [self.recovery_due, self.hold_due, repeat].into_iter().flatten().min()
+    }
+
+    /// Something from outside the window's own events.
+    pub fn wake(&mut self, wake: Wake) {
+        match wake {
+            Wake::Opened(files) => {
+                for file in &files {
+                    let editor = &mut self.session.editor;
+                    if let Err(err) = editor.open_in_tab(file) {
+                        editor.message = error(err);
+                    }
+                }
+                let effects = self.session.settle();
+                self.effects(effects);
+                self.host.raise();
+            }
+            Wake::QuitRequested => self.effects(vec![Effect::CloseAll]),
+            Wake::Menu(action) => match action.strip_prefix(':') {
+                Some(command) => {
+                    self.session.editor.run_command(command);
+                    let effects = self.session.settle();
+                    self.effects(effects);
+                }
+                None => {
+                    for key in parse_keys(&action) {
+                        self.key(key);
+                    }
+                }
+            },
+            Wake::Redraw => {
+                self.session.kernels.poll(&mut self.session.editor);
+                self.host.request_redraw()
+            }
+            Wake::Drive(line) => self.drive(&line),
+            #[cfg(target_os = "ios")]
+            Wake::Keyboard => {
+                self.layout();
+                if !self.session.view.keyboard {
+                    // Put away, perhaps by the system's own key: it is not
+                    // brought back until the text is tapped again.
+                    self.keyboard_wanted = false;
+                }
+                self.session.view.follow_cursor(&mut self.session.editor);
+                self.after_input();
+            }
+            #[cfg(target_os = "ios")]
+            Wake::HardKey(key) => {
+                self.held_key = key.map(|key| (key, Instant::now() + REPEAT.0));
+                if let Some(key) = key {
+                    self.key(key);
+                }
+            }
+            #[cfg(target_os = "ios")]
+            Wake::Command(command) => {
+                self.session.editor.run_command(&command);
+                let effects = self.session.settle();
+                self.effects(effects);
+            }
+            #[cfg(target_os = "ios")]
+            Wake::DismissKeyboard => {
+                self.keyboard_wanted = false;
+                self.after_input();
+            }
+            #[cfg(target_os = "ios")]
+            Wake::Folder(dir) => {
+                self.session.editor.set_folder(dir);
+                self.after_input();
+            }
+            #[cfg(target_os = "ios")]
+            Wake::Arrived => {
+                self.session.editor.refresh_sidebar();
+                self.after_input();
+            }
+            Wake::Request(id, request, reply) => self.request(id, &request, reply),
+            Wake::Gone(id) => {
+                self.waiters.retain(|waiter| waiter.id != id);
+                self.session.kernels.forget(id);
+                self.agent_changed();
+            }
         }
     }
 
     /// Keeps the window chrome in step with the editor after any input.
-    fn after_input(&mut self) {
+    pub fn after_input(&mut self) {
+        if self.quitting {
+            return;
+        }
         let editor = &self.session.editor;
         let title = format!(
             "{}{} — Stet",
@@ -599,7 +576,7 @@ impl Running {
             if editor.buf.is_dirty() { " •" } else { "" }
         );
         if title != self.title {
-            self.window.set_title(&title);
+            self.host.set_title(&title);
             self.title = title;
         }
         // Composition belongs to typing, not to normal-mode commands.
@@ -618,7 +595,7 @@ impl Running {
         #[cfg(target_os = "ios")]
         let ime = asked || (ime && self.keyboard_wanted);
         if ime != self.ime_allowed {
-            self.window.set_ime_allowed(ime);
+            self.host.set_ime_allowed(ime);
             self.ime_allowed = ime;
         }
         // An app can be ended without a word: which document was open is
@@ -629,70 +606,7 @@ impl Running {
             self.save_state();
         }
         self.recovery_due = Some(Instant::now() + RECOVERY_DELAY);
-        self.window.request_redraw();
-    }
-
-    fn redraw(&mut self) {
-        for image in self.session.view.uploads() {
-            self.gpu.upload_image(image.id, image.width, image.height, &image.rgba);
-        }
-        let stale = self.session.view.images.evict(Instant::now());
-        self.gpu.free_images(&stale);
-        #[cfg(feature = "substack")]
-        self.session.publish.poll(&mut self.session.editor);
-        #[cfg(feature = "youtube")]
-        self.session.youtube.poll(&mut self.session.editor);
-        self.session.kernels.poll(&mut self.session.editor);
-        if !self.drawn {
-            crate::timing("first redraw requested");
-        }
-        self.glide();
-        let frame = self.session.view.frame(&mut self.session.editor);
-        if !self.drawn {
-            crate::timing("first frame laid out");
-        }
-        let texture = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(texture) => texture,
-            // An occluded window is drawn again when it is shown (see
-            // `WindowEvent::Occluded`); asking now would spin while hidden.
-            wgpu::CurrentSurfaceTexture::Occluded => return,
-            // A timeout drops the frame, so ask for another rather than wait
-            // for input: the first frame can time out while the window is
-            // still coming on screen.
-            wgpu::CurrentSurfaceTexture::Timeout => {
-                self.window.request_redraw();
-                return;
-            }
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Suboptimal(_) => {
-                self.surface.configure(&self.gpu.device, &self.surface_config);
-                self.window.request_redraw();
-                return;
-            }
-            wgpu::CurrentSurfaceTexture::Lost => {
-                if let Ok(surface) = self.instance.create_surface(self.window.clone()) {
-                    self.surface = surface;
-                    self.surface.configure(&self.gpu.device, &self.surface_config);
-                    self.window.request_redraw();
-                }
-                return;
-            }
-            wgpu::CurrentSurfaceTexture::Validation => return,
-        };
-        if !self.drawn {
-            crate::timing("first surface texture acquired");
-        }
-        let target = texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let size = (self.surface_config.width, self.surface_config.height);
-        let view = &mut self.session.view;
-        self.gpu
-            .render(&target, size, self.origin, &frame, &view.layouts, &mut view.fonts);
-        self.gpu.queue.present(texture);
-        if self.session.view.animating() {
-            self.window.request_redraw();
-        }
-        if !std::mem::replace(&mut self.drawn, true) {
-            crate::timing("first frame presented");
-        }
+        self.host.request_redraw();
     }
 
     fn open(&mut self, path: &Path) {
@@ -702,73 +616,120 @@ impl Running {
         }
     }
 
-    fn save_as(&mut self) -> bool {
-        let Some(path) = platform::pick_save(&self.session.editor.file_name()) else {
-            return false;
-        };
-        let editor = &mut self.session.editor;
-        match editor.save(Some(&path), true) {
-            Ok(()) => true,
-            Err(err) => {
-                editor.message = error(err);
-                false
-            }
+    fn save_as(&mut self, then: Option<Leaving>) {
+        let name = self.session.editor.file_name();
+        self.ask(Ask::SaveAs { name, then });
+    }
+
+    /// Asks the writer something. A phone has its answer at once; a desktop
+    /// brings one to `answered` when the dialog closes.
+    fn ask(&mut self, ask: Ask) {
+        match self.host.ask(&ask) {
+            Some(answer) => self.answered(ask, answer),
+            None => self.asking = true,
         }
     }
 
-    /// True when the active document may be discarded or was saved.
-    fn confirm_discard(&mut self) -> bool {
-        if !self.session.editor.buf.is_dirty() {
-            return true;
-        }
-        match platform::confirm_unsaved(&self.session.editor.file_name()) {
-            Unsaved::Discard => true,
-            Unsaved::Cancel => false,
-            Unsaved::Save if self.session.editor.path.is_none() => self.save_as(),
-            Unsaved::Save => {
+    /// Carries on from a question. `effects` then picks up what it held up.
+    pub fn answered(&mut self, ask: Ask, answer: Answer) {
+        self.asking = false;
+        match (ask, answer) {
+            (Ask::Open, Answer::Path(Some(path))) => {
+                self.open(&path);
+                self.settle_later();
+            }
+            (Ask::Open, _) if cfg!(target_os = "ios") => {
+                // The app's folder is where its documents are.
                 let editor = &mut self.session.editor;
+                if !(editor.sidebar.visible && editor.sidebar.focused) {
+                    editor.toggle_sidebar();
+                }
+            }
+            (Ask::Folder, Answer::Path(Some(dir))) => {
+                let _ = std::env::set_current_dir(&dir);
+                self.session.editor.set_folder(dir);
+            }
+            (Ask::SaveAs { then, .. }, Answer::Path(Some(path))) => self.save(Some(&path), true, then),
+            (Ask::Unsaved { then, .. }, Answer::Unsaved(Unsaved::Discard)) => self.left(then),
+            (Ask::Unsaved { then, .. }, Answer::Unsaved(Unsaved::Save)) => {
+                let editor = &self.session.editor;
                 // Saying yes to saving is saying yes to closing; only a
                 // change made elsewhere is asked about again.
-                let force = editor.changed_on_disk();
-                if force && !platform::confirm_overwrite(&editor.file_name()) {
-                    return false;
-                }
-                match editor.save(None, force) {
-                    Ok(()) => true,
-                    Err(err) => {
-                        editor.message = error(err);
-                        false
-                    }
+                if editor.path.is_none() {
+                    self.save_as(Some(then));
+                } else if editor.changed_on_disk() {
+                    let name = editor.file_name();
+                    self.ask(Ask::Overwrite { name, then });
+                } else {
+                    self.save(None, false, Some(then));
                 }
             }
+            (Ask::Overwrite { then, .. }, Answer::Overwrite(true)) => self.save(None, true, Some(then)),
+            // Backed out: whatever was closing stays open.
+            _ => {}
         }
     }
 
-    /// Asks about every unsaved document; false if the user backs out.
-    fn confirm_all(&mut self) -> bool {
-        for index in self.session.editor.dirty_tabs() {
-            self.session.editor.switch_tab(index);
-            self.session.settle();
-            self.redraw();
-            if !self.confirm_discard() {
-                return false;
-            }
+    fn save(&mut self, path: Option<&Path>, force: bool, then: Option<Leaving>) {
+        let editor = &mut self.session.editor;
+        match (editor.save(path, force), then) {
+            (Ok(()), Some(then)) => self.left(then),
+            (Ok(()), None) => {}
+            (Err(err), _) => editor.message = error(err),
         }
-        true
+    }
+
+    /// Lets the document in front go, once anything unsaved is dealt with.
+    fn leave(&mut self, then: Leaving) {
+        if !self.session.editor.buf.is_dirty() {
+            return self.left(then);
+        }
+        let name = self.session.editor.file_name();
+        self.ask(Ask::Unsaved { name, then });
+    }
+
+    /// The document in front may be discarded, or was saved.
+    fn left(&mut self, then: Leaving) {
+        match then {
+            Leaving::Tab => {
+                self.session.editor.close_tab(true);
+                self.settle_later();
+            }
+            Leaving::All(tabs) => self.next_tab(tabs),
+        }
+    }
+
+    /// Asks about each of `tabs` in turn, then quits.
+    fn next_tab(&mut self, mut tabs: VecDeque<usize>) {
+        let Some(index) = tabs.pop_front() else {
+            return self.quit();
+        };
+        self.session.editor.switch_tab(index);
+        self.session.settle();
+        self.host.request_redraw();
+        self.leave(Leaving::All(tabs));
+    }
+
+    fn settle_later(&mut self) {
+        let effects = self.session.settle();
+        self.queue.extend(effects);
     }
 
     #[cfg(not(target_os = "ios"))]
-    fn quit(&mut self, event_loop: &ActiveEventLoop) {
+    fn quit(&mut self) {
         platform::stop_listening(self.listening);
         self.save_state();
         self.session.editor.shutdown();
-        event_loop.exit();
+        self.quitting = true;
+        self.queue.clear();
+        self.recovery_due = None;
+        self.host.exit();
     }
 
     /// An iOS app is not quit from inside: closing the last document leaves
     /// an empty page, and the system ends the app when it wants the room.
     #[cfg(target_os = "ios")]
-    fn quit(&mut self, _: &ActiveEventLoop) {
+    fn quit(&mut self) {
         let editor = &mut self.session.editor;
         editor.new_tab();
         // Bounded: closing from a margin closes the margin first.
@@ -787,7 +748,7 @@ impl Running {
 
     /// What is done on the way out of the foreground, or of the window's
     /// focus: nothing typed so far is lost if this is the last that is heard.
-    fn stepping_away(&mut self) {
+    pub fn stepping_away(&mut self) {
         let editor = &mut self.session.editor;
         editor.autosave_margin();
         editor.write_recovery();
@@ -800,11 +761,11 @@ impl Running {
             editor.take_effects();
             editor.message = said;
             self.save_state();
-            self.window.request_redraw();
+            self.host.request_redraw();
         }
     }
 
-    fn came_back(&mut self) {
+    pub fn came_back(&mut self) {
         #[cfg(target_os = "macos")]
         {
             self.session.view.reduce_motion = crate::macos::reduce_motion();
@@ -822,14 +783,12 @@ impl Running {
 
     fn save_state(&self) {
         let editor = &self.session.editor;
-        let size = self.window.inner_size().to_logical::<f32>(self.window.scale_factor());
         platform::State {
             theme: Some(editor.theme.name.clone()),
             zoom: Some(self.session.view.zoom),
             prose_font: editor.config.prose_font.first().cloned(),
             mono_font: editor.config.mono_font.first().cloned(),
-            window: (self.window.fullscreen().is_none() && cfg!(not(target_os = "ios")))
-                .then_some((size.width, size.height)),
+            window: self.host.size_to_keep(),
             last: platform::remembered(editor.path.as_deref()),
             // Kept by the sheets that set them, not by the window.
             ..platform::State::load()
@@ -837,53 +796,33 @@ impl Running {
         .save();
     }
 
-    fn effects(&mut self, effects: Vec<Effect>, event_loop: &ActiveEventLoop) {
-        let mut queue: std::collections::VecDeque<Effect> = effects.into();
-        while let Some(effect) = queue.pop_front() {
+    pub fn effects(&mut self, effects: Vec<Effect>) {
+        self.queue.extend(effects);
+        // A question holds up whatever was to follow it.
+        while !self.asking
+            && let Some(effect) = self.queue.pop_front()
+        {
             match effect {
-                Effect::Quit => return self.quit(event_loop),
-                Effect::Close if self.confirm_discard() => {
-                    self.session.editor.close_tab(true);
-                    queue.extend(self.session.settle());
+                Effect::Quit => return self.quit(),
+                Effect::Close => self.leave(Leaving::Tab),
+                Effect::CloseAll => {
+                    let tabs = self.session.editor.dirty_tabs().into_iter().collect();
+                    self.next_tab(tabs);
                 }
-                Effect::CloseAll if self.confirm_all() => return self.quit(event_loop),
-                Effect::OpenDialog => {
-                    if let Some(path) = platform::pick_file() {
-                        self.open(&path);
-                        queue.extend(self.session.settle());
-                    } else if cfg!(target_os = "ios") {
-                        // The app's folder is where its documents are.
-                        let editor = &mut self.session.editor;
-                        if !(editor.sidebar.visible && editor.sidebar.focused) {
-                            editor.toggle_sidebar();
-                        }
-                    }
-                }
+                Effect::OpenDialog => self.ask(Ask::Open),
                 Effect::ChooseFolder => {
                     #[cfg(target_os = "ios")]
                     crate::ios::choose_folder();
                     #[cfg(not(target_os = "ios"))]
-                    if let Some(dir) = platform::pick_folder() {
-                        let _ = std::env::set_current_dir(&dir);
-                        self.session.editor.set_folder(dir);
-                    }
+                    self.ask(Ask::Folder);
                 }
-                Effect::SaveAsDialog => {
-                    self.save_as();
-                }
+                Effect::SaveAsDialog => self.save_as(None),
                 Effect::OpenUrl(url) => {
                     if let Err(err) = platform::open_url(&url) {
                         self.session.editor.message = error(format!("cannot open {url}: {err}"));
                     }
                 }
-                Effect::ToggleFullscreen => {
-                    let next = self
-                        .window
-                        .fullscreen()
-                        .is_none()
-                        .then_some(Fullscreen::Borderless(None));
-                    self.window.set_fullscreen(next);
-                }
+                Effect::ToggleFullscreen => self.host.toggle_fullscreen(),
                 Effect::AgentMessage { text, selection } => self.agent_message(text, selection),
                 Effect::ThemeChanged | Effect::FontChanged | Effect::Zoom(_) => self.save_state(),
                 _ => {}
@@ -915,18 +854,12 @@ impl Running {
         };
         if self.session.editor.agent != agent {
             self.session.editor.agent = agent;
-            self.window.request_redraw();
+            self.host.request_redraw();
         }
     }
 
     /// One request from the socket.
-    fn request(
-        &mut self,
-        id: u64,
-        request: &str,
-        reply: std::sync::mpsc::Sender<String>,
-        event_loop: &ActiveEventLoop,
-    ) {
+    fn request(&mut self, id: u64, request: &str, reply: std::sync::mpsc::Sender<String>) {
         let parsed: serde_json::Value = serde_json::from_str(request).unwrap_or_default();
         // Operating the window itself: keys, commands, clicks, and a picture
         // of what it shows. These go through the same handlers as real input.
@@ -955,7 +888,7 @@ impl Running {
                 let _ = reply.send(r#"{"ok":false,"error":"`path` is missing"}"#.to_string());
                 return;
             }
-            self.drive(&line, event_loop);
+            self.drive(&line);
             let editor = &mut self.session.editor;
             let answer = serde_json::json!({
                 "ok": true,
@@ -972,7 +905,7 @@ impl Running {
         if parsed["cmd"] == "command" {
             self.session.editor.run_command(&text("command"));
             let effects = self.session.settle();
-            self.effects(effects, event_loop);
+            self.effects(effects);
             let editor = &self.session.editor;
             let failed = editor.message.as_ref().is_some_and(|message| message.error);
             let answer = serde_json::json!({
@@ -987,7 +920,7 @@ impl Running {
             let answer = crate::ctl::pictures(&mut self.session, &parsed);
             let _ = reply.send(answer.to_string());
             let effects = self.session.settle();
-            return self.effects(effects, event_loop);
+            return self.effects(effects);
         }
         if parsed["cmd"] == "wait" {
             let name = parsed["name"]
@@ -1008,15 +941,14 @@ impl Running {
         if crate::notebook::agent::COMMANDS.contains(&parsed["cmd"].as_str().unwrap_or("")) {
             crate::notebook::agent::request(&mut self.session, id, &parsed, reply);
             let effects = self.session.settle();
-            return self.effects(effects, event_loop);
+            return self.effects(effects);
         }
         let (answer, raise) = crate::ctl::handle(&mut self.session.editor, request);
         let _ = reply.send(answer.to_string());
         let effects = self.session.settle();
-        self.effects(effects, event_loop);
+        self.effects(effects);
         if raise {
-            self.window.set_minimized(false);
-            self.window.focus_window();
+            self.host.raise();
         }
     }
 
@@ -1051,12 +983,12 @@ impl Running {
         self.agent_changed();
     }
 
-    fn key(&mut self, key: KeyEvent, event_loop: &ActiveEventLoop) {
+    pub fn key(&mut self, key: KeyEvent) {
         let effects = self.session.key(key);
-        self.effects(effects, event_loop);
+        self.effects(effects);
     }
 
-    fn mouse_press(&mut self, event_loop: &ActiveEventLoop) {
+    pub fn mouse_press(&mut self) {
         let now = Instant::now();
         let clicks = match self.last_click {
             Some((at, place, clicks)) if now - at < DOUBLE && self.near(place, self.mouse) && clicks < 3 => clicks + 1,
@@ -1066,19 +998,19 @@ impl Running {
         let session = &mut self.session;
         if session.view.retouch.is_some() {
             session.retouch_press(self.mouse.0, self.mouse.1);
-            return self.effects(Vec::new(), event_loop);
+            return self.effects(Vec::new());
         }
         let command = if cfg!(target_os = "macos") {
-            self.mods.super_key()
+            self.mods.sup
         } else {
-            self.mods.control_key()
+            self.mods.ctrl
         };
         let editor = &mut session.editor;
         let target = session.view.target_at(self.mouse.0, self.mouse.1);
         if editor.context_menu.is_some() && !matches!(target, Some(Target::ContextRow(_) | Target::ContextMenu)) {
             // A click elsewhere only dismisses the menu.
             editor.close_context_menu();
-            return self.effects(Vec::new(), event_loop);
+            return self.effects(Vec::new());
         }
         match target {
             Some(Target::ContextRow(index)) => editor.menu_click(index),
@@ -1153,13 +1085,13 @@ impl Running {
                 } else {
                     // A double or triple click can be dragged on from, too.
                     self.dragging = true;
-                    editor.mouse_down(pos, clicks, self.mods.shift_key());
+                    editor.mouse_down(pos, clicks, self.mods.shift);
                 }
             }
         }
         session.view.goal_x = None;
         let effects = session.settle();
-        self.effects(effects, event_loop);
+        self.effects(effects);
     }
 
     /// True if two presses are close enough to be one place pressed twice:
@@ -1174,10 +1106,10 @@ impl Running {
     }
 
     /// A finger came down, moved or lifted, at a place in the window.
-    fn touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, event_loop: &ActiveEventLoop) {
+    pub fn touch(&mut self, id: u64, phase: Touch, x: f32, y: f32) {
         let (x, y) = (x - self.origin.0, y - self.origin.1);
         let now = Instant::now();
-        if phase == TouchPhase::Started {
+        if phase == Touch::Started {
             self.glide = None;
             if let Some(first) = &mut self.finger {
                 // Two fingers are a pinch, or a mistake; neither is a tap.
@@ -1192,7 +1124,7 @@ impl Running {
             let grabbed = self.session.view.retouch.is_some()
                 || matches!(self.session.view.target_at(x, y), Some(Target::Divider));
             if grabbed {
-                self.mouse_press(event_loop);
+                self.mouse_press();
             } else {
                 self.hold_due = Some(now + HOLD);
             }
@@ -1209,7 +1141,7 @@ impl Running {
         let Some(mut finger) = self.finger.take_if(|finger| finger.id == id) else {
             return;
         };
-        if phase == TouchPhase::Moved {
+        if phase == Touch::Moved {
             let slop = 10.0 * self.session.view.scale;
             if finger.doing == Doing::Undecided
                 && ((x - finger.start.0).abs() > slop || (y - finger.start.1).abs() > slop)
@@ -1222,7 +1154,7 @@ impl Running {
                 });
                 let on_text = self.session.view.target_at(finger.start.0, finger.start.1).is_none();
                 if again && on_text {
-                    self.mouse_press(event_loop);
+                    self.mouse_press();
                     finger.doing = Doing::Pointing;
                 } else {
                     finger.doing = Doing::Scrolling;
@@ -1249,13 +1181,13 @@ impl Running {
         // Lifted, or taken away by the system.
         self.hold_due = None;
         match finger.doing {
-            Doing::Undecided if phase == TouchPhase::Ended => self.tap(event_loop),
+            Doing::Undecided if phase == Touch::Ended => self.tap(),
             Doing::Scrolling => {
                 let flicked = now.saturating_duration_since(finger.last.0) < Duration::from_millis(80)
                     && finger.speed.abs() > 120.0 * self.session.view.scale;
-                if phase == TouchPhase::Ended && flicked && !self.session.view.reduce_motion {
+                if phase == Touch::Ended && flicked && !self.session.view.reduce_motion {
                     self.glide = Some((finger.speed, now));
-                    self.window.request_redraw();
+                    self.host.request_redraw();
                 }
             }
             Doing::Pointing => self.mouse_release(),
@@ -1265,7 +1197,7 @@ impl Running {
 
     /// A finger touched a place and lifted: a click there. The keyboard
     /// comes only for `edit`; once typing, a tap in the text keeps it up.
-    fn tap(&mut self, event_loop: &ActiveEventLoop) {
+    fn tap(&mut self) {
         let view = &self.session.view;
         let target = view.target_at(self.mouse.0, self.mouse.1);
         let drawer = view.drawer();
@@ -1274,7 +1206,7 @@ impl Running {
             // may have put it away since.
             self.ime_allowed = false;
         }
-        self.mouse_press(event_loop);
+        self.mouse_press();
         self.mouse_release();
         // A document chosen from the drawer puts the drawer away.
         let sidebar = &mut self.session.editor.sidebar;
@@ -1285,11 +1217,11 @@ impl Running {
     }
 
     /// The finger has stayed where it came down: the menu for what is under it.
-    fn held(&mut self, event_loop: &ActiveEventLoop) {
+    fn held(&mut self) {
         self.hold_due = None;
         if let Some(finger) = self.finger.as_mut().filter(|finger| finger.doing == Doing::Undecided) {
             finger.doing = Doing::Spent;
-            self.context_click(event_loop);
+            self.context_click();
         }
     }
 
@@ -1307,7 +1239,8 @@ impl Running {
 
     /// Two fingers moved apart or together: the text grows or shrinks, a
     /// step at a time.
-    fn pinch(&mut self, delta: f64) {
+    #[cfg(target_os = "ios")]
+    pub fn pinch(&mut self, delta: f64) {
         self.pinch += delta;
         let steps = (self.pinch / 0.1).trunc();
         if steps != 0.0 {
@@ -1316,12 +1249,12 @@ impl Running {
             view.set_zoom(steps as i32);
             view.follow_cursor(&mut self.session.editor);
             self.save_state();
-            self.window.request_redraw();
+            self.host.request_redraw();
         }
     }
 
     /// A right-click: the menu for whatever is under the pointer.
-    fn context_click(&mut self, event_loop: &ActiveEventLoop) {
+    pub fn context_click(&mut self) {
         let session = &mut self.session;
         let (x, y) = self.mouse;
         if session.view.retouch.is_some() {
@@ -1350,33 +1283,29 @@ impl Running {
             _ => {}
         }
         let effects = session.settle();
-        self.effects(effects, event_loop);
+        self.effects(effects);
     }
 
-    fn mouse_move(&mut self, x: f32, y: f32) {
+    pub fn mouse_move(&mut self, x: f32, y: f32) {
         self.mouse = (x, y);
         if let Some(retouch) = &mut self.session.view.retouch {
             if retouch.dragging() {
                 retouch.drag(x, y);
-                self.window.request_redraw();
+                self.host.request_redraw();
             }
             return;
         }
         if self.splitting {
             let session = &mut self.session;
             session.view.drag_split(&session.editor, x);
-            self.window.request_redraw();
+            self.host.request_redraw();
             return;
         }
         if self.session.view.pointer_moved(x, y) {
-            self.window.request_redraw();
+            self.host.request_redraw();
         }
         let over = matches!(self.session.view.target_at(x, y), Some(Target::Divider));
-        self.window.set_cursor(if over {
-            CursorIcon::ColResize
-        } else {
-            CursorIcon::Default
-        });
+        self.host.set_split_cursor(over);
         if self.dragging {
             let session = &mut self.session;
             let pos = session.view.hit(&mut session.editor, x, y);
@@ -1385,7 +1314,7 @@ impl Running {
         }
     }
 
-    fn mouse_release(&mut self) {
+    pub fn mouse_release(&mut self) {
         self.dragging = false;
         self.splitting = false;
         if let Some(retouch) = &mut self.session.view.retouch {
@@ -1394,7 +1323,13 @@ impl Running {
         self.session.editor.mouse_up();
     }
 
-    fn wheel(&mut self, pixels: f32) {
+    /// How far one line of a mouse wheel goes, in pixels.
+    pub fn wheel_line(&self) -> f32 {
+        let config = &self.session.editor.config;
+        config.font_size * config.line_height * self.session.view.scale
+    }
+
+    pub fn wheel(&mut self, pixels: f32) {
         let session = &mut self.session;
         let over = session.view.target_at(self.mouse.0, self.mouse.1);
         if session.editor.palette.is_some() || session.editor.sheet.is_some() || session.view.retouch.is_some() {
@@ -1424,10 +1359,10 @@ impl Running {
         } else {
             session.view.scroll_by(&mut session.editor, pixels);
         }
-        self.window.request_redraw();
+        self.host.request_redraw();
     }
 
-    fn drop_file(&mut self, path: &Path, event_loop: &ActiveEventLoop) {
+    pub fn drop_file(&mut self, path: &Path) {
         let editor = &mut self.session.editor;
         let on_margin =
             editor.margin_visible() && (self.session.view.over_other_pane(editor, self.mouse.0) != editor.in_margin());
@@ -1451,14 +1386,14 @@ impl Running {
             self.open(path);
             self.session.settle()
         };
-        self.effects(effects, event_loop);
+        self.effects(effects);
     }
 
     /// One scripted input line. Positions are in logical points.
-    fn drive(&mut self, line: &str, event_loop: &ActiveEventLoop) {
+    fn drive(&mut self, line: &str) {
         let (command, rest) = line.split_once(' ').unwrap_or((line, ""));
         let numbers: Vec<f32> = rest.split_whitespace().filter_map(|word| word.parse().ok()).collect();
-        let scale = self.window.scale_factor() as f32;
+        let scale = self.host.scale();
         let point = |at: usize| {
             (
                 numbers.get(at).copied().unwrap_or(0.0) * scale,
@@ -1468,27 +1403,28 @@ impl Running {
         match command {
             "keys" => {
                 for key in parse_keys(rest) {
-                    self.key(key, event_loop);
+                    self.key(key);
                 }
             }
             "text" => {
                 let effects = self.session.text(rest);
-                self.effects(effects, event_loop);
+                self.effects(effects);
             }
             "click" => {
                 let (x, y) = point(0);
                 self.mouse_move(x, y);
-                self.mods = match rest.split_whitespace().last() {
-                    Some("cmd") => ModifiersState::SUPER,
-                    Some("ctrl") => ModifiersState::CONTROL,
-                    Some("shift") => ModifiersState::SHIFT,
-                    _ => ModifiersState::empty(),
+                let held = rest.split_whitespace().last().unwrap_or("");
+                self.mods = Mods {
+                    sup: held == "cmd",
+                    ctrl: held == "ctrl",
+                    shift: held == "shift",
+                    alt: false,
                 };
                 for _ in 0..numbers.get(2).map_or(1, |count| *count as usize).clamp(1, 3) {
-                    self.mouse_press(event_loop);
+                    self.mouse_press();
                     self.mouse_release();
                 }
-                self.mods = ModifiersState::empty();
+                self.mods = Mods::default();
             }
             "move" => {
                 let (x, y) = point(0);
@@ -1497,7 +1433,7 @@ impl Running {
             "rclick" => {
                 let (x, y) = point(0);
                 self.mouse_move(x, y);
-                self.context_click(event_loop);
+                self.context_click();
             }
             "drag" => {
                 let ((x0, y0), (x1, y1)) = (point(0), point(2));
@@ -1505,10 +1441,10 @@ impl Running {
                 self.last_click = None;
                 // A fifth number: begin with a double (2) or triple (3) click.
                 for _ in 1..numbers.get(4).map_or(1, |count| *count as usize).clamp(1, 3) {
-                    self.mouse_press(event_loop);
+                    self.mouse_press();
                     self.mouse_release();
                 }
-                self.mouse_press(event_loop);
+                self.mouse_press();
                 for step in 1..=8 {
                     let t = step as f32 / 8.0;
                     self.mouse_move(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
@@ -1521,16 +1457,16 @@ impl Running {
                 self.wheel(numbers.get(2).copied().unwrap_or(0.0) * scale);
             }
             "resize" => {
-                let _ = self.window.request_inner_size(LogicalSize::new(
+                self.host.resize(
                     numbers.first().copied().unwrap_or(1040.0),
                     numbers.get(1).copied().unwrap_or(760.0),
-                ));
+                );
             }
-            "drop" => self.drop_file(Path::new(rest.trim()), event_loop),
+            "drop" => self.drop_file(Path::new(rest.trim())),
             "shot" => {
                 // What the window shows now, straight from its own renderer.
-                self.redraw();
-                if let Err(err) = capture(&mut self.gpu, &mut self.session, Path::new(rest.trim())) {
+                self.begin_frame();
+                if let Err(err) = self.host.capture(&mut self.session, Path::new(rest.trim())) {
                     eprintln!("stet: shot: {err}");
                 }
             }
@@ -1539,293 +1475,29 @@ impl Running {
                 let (from, to) = (point(0), if command == "swipe" { point(2) } else { point(0) });
                 let at = |(x, y): (f32, f32)| (x + self.origin.0, y + self.origin.1);
                 let (from, to) = (at(from), at(to));
-                self.touch(0, TouchPhase::Started, from.0, from.1, event_loop);
+                self.touch(0, Touch::Started, from.0, from.1);
                 for step in 1..=8 {
                     let t = step as f32 / 8.0;
                     if command == "swipe" {
                         let (x, y) = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
-                        self.touch(0, TouchPhase::Moved, x, y, event_loop);
+                        self.touch(0, Touch::Moved, x, y);
                     }
                 }
                 if command == "hold" {
-                    self.held(event_loop);
+                    self.held();
                 }
-                self.touch(0, TouchPhase::Ended, to.0, to.1, event_loop);
+                self.touch(0, Touch::Ended, to.0, to.1);
                 // A scripted swipe ends where it ends, with no glide after.
                 self.glide = None;
             }
-            "quit" => self.quit(event_loop),
+            "quit" => self.quit(),
             _ => {}
         }
-        self.window.request_redraw();
-    }
-
-    fn event(&mut self, event: WindowEvent, event_loop: &ActiveEventLoop) {
-        match event {
-            WindowEvent::CloseRequested => self.effects(vec![Effect::CloseAll], event_loop),
-            WindowEvent::Resized(size) => self.resize(size.width, size.height),
-            WindowEvent::ScaleFactorChanged { .. } => {
-                self.session.view.invalidate();
-                let size = surface_size(&self.window);
-                self.resize(size.width, size.height);
-            }
-            WindowEvent::RedrawRequested => self.redraw(),
-            // A frame asked for while the window was hidden was dropped.
-            WindowEvent::Occluded(false) => self.window.request_redraw(),
-            WindowEvent::ModifiersChanged(mods) => self.mods = mods.state(),
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                match event.logical_key {
-                    WinitKey::Named(NamedKey::F11) => return self.effects(vec![Effect::ToggleFullscreen], event_loop),
-                    WinitKey::Named(NamedKey::ContextMenu) | WinitKey::Named(NamedKey::F10)
-                        if event.logical_key == WinitKey::Named(NamedKey::ContextMenu) || self.mods.shift_key() =>
-                    {
-                        self.session.editor.open_context_menu(stet_core::editor::MenuAt::Cursor);
-                        return self.effects(Vec::new(), event_loop);
-                    }
-                    WinitKey::Named(NamedKey::F1) => {
-                        self.session.editor.open_palette(PaletteKind::Help);
-                        return self.effects(Vec::new(), event_loop);
-                    }
-                    _ => {}
-                }
-                if let Some(key) = map_key(&event, self.mods) {
-                    self.key(key, event_loop);
-                }
-            }
-            WindowEvent::Ime(Ime::Commit(text)) => {
-                let effects = self.session.text(&text);
-                self.effects(effects, event_loop);
-            }
-            WindowEvent::CursorMoved { position, .. } => {
-                self.mouse_move(position.x as f32 - self.origin.0, position.y as f32 - self.origin.1)
-            }
-            WindowEvent::Touch(touch) if self.session.view.touch => self.touch(
-                touch.id,
-                touch.phase,
-                touch.location.x as f32,
-                touch.location.y as f32,
-                event_loop,
-            ),
-            WindowEvent::PinchGesture { delta, .. } if self.session.view.touch => self.pinch(delta),
-            WindowEvent::MouseInput {
-                state,
-                button: MouseButton::Left,
-                ..
-            } => match state {
-                ElementState::Pressed => self.mouse_press(event_loop),
-                ElementState::Released => self.mouse_release(),
-            },
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button: MouseButton::Right,
-                ..
-            } => self.context_click(event_loop),
-            WindowEvent::MouseWheel { delta, .. } => {
-                let session = &self.session;
-                let line = session.editor.config.font_size * session.editor.config.line_height * session.view.scale;
-                self.wheel(match delta {
-                    MouseScrollDelta::LineDelta(_, y) => -y * line * 3.0,
-                    MouseScrollDelta::PixelDelta(PhysicalPosition { y, .. }) => -y as f32,
-                });
-            }
-            WindowEvent::DroppedFile(path) => self.drop_file(&path, event_loop),
-            WindowEvent::Focused(true) => self.came_back(),
-            WindowEvent::Focused(false) => self.stepping_away(),
-            _ => {}
-        }
+        self.host.request_redraw();
     }
 }
 
-impl ApplicationHandler<Wake> for App {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some(running) = &mut self.running {
-            // Back in the foreground, on the platforms that have one.
-            if cfg!(target_os = "ios") {
-                running.came_back();
-            }
-            return;
-        }
-        let Some(prepared) = self.prepared.take() else { return };
-        match Running::new(event_loop, prepared, self.proxy.clone()) {
-            Ok(mut running) => {
-                running.listening = self.listening;
-                self.running = Some(running);
-                for wake in std::mem::take(&mut self.early) {
-                    self.user_event(event_loop, wake);
-                }
-            }
-            Err(err) => {
-                // Said now as well: an iOS event loop never returns to say it.
-                if cfg!(target_os = "ios") {
-                    eprintln!("stet: {err}");
-                }
-                self.error = Some(err);
-                event_loop.exit();
-            }
-        }
-    }
-
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        if let Some(running) = &mut self.running {
-            running.event(event, event_loop);
-        }
-    }
-
-    fn suspended(&mut self, _: &ActiveEventLoop) {
-        if let Some(running) = &mut self.running {
-            running.stepping_away();
-        }
-    }
-
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, wake: Wake) {
-        let Some(running) = &mut self.running else {
-            // A file opened from Finder can arrive before the window does.
-            return self.early.push(wake);
-        };
-        match wake {
-            Wake::Opened(files) => {
-                for file in &files {
-                    let editor = &mut running.session.editor;
-                    if let Err(err) = editor.open_in_tab(file) {
-                        editor.message = error(err);
-                    }
-                }
-                let effects = running.session.settle();
-                running.effects(effects, event_loop);
-                running.window.set_minimized(false);
-                running.window.focus_window();
-            }
-            Wake::QuitRequested => running.effects(vec![Effect::CloseAll], event_loop),
-            Wake::Menu(action) => match action.strip_prefix(':') {
-                Some(command) => {
-                    running.session.editor.run_command(command);
-                    let effects = running.session.settle();
-                    running.effects(effects, event_loop);
-                }
-                None => {
-                    for key in parse_keys(&action) {
-                        running.key(key, event_loop);
-                    }
-                }
-            },
-            Wake::Redraw => {
-                running.session.kernels.poll(&mut running.session.editor);
-                running.window.request_redraw()
-            }
-            Wake::Drive(line) => running.drive(&line, event_loop),
-            #[cfg(target_os = "ios")]
-            Wake::Keyboard => {
-                running.layout();
-                if !running.session.view.keyboard {
-                    // Put away, perhaps by the system's own key: it is not
-                    // brought back until the text is tapped again.
-                    running.keyboard_wanted = false;
-                }
-                running.session.view.follow_cursor(&mut running.session.editor);
-                running.after_input();
-            }
-            #[cfg(target_os = "ios")]
-            Wake::HardKey(key) => {
-                running.held_key = key.map(|key| (key, Instant::now() + REPEAT.0));
-                if let Some(key) = key {
-                    running.key(key, event_loop);
-                }
-            }
-            #[cfg(target_os = "ios")]
-            Wake::Command(command) => {
-                running.session.editor.run_command(&command);
-                let effects = running.session.settle();
-                running.effects(effects, event_loop);
-            }
-            #[cfg(target_os = "ios")]
-            Wake::DismissKeyboard => {
-                running.keyboard_wanted = false;
-                running.after_input();
-            }
-            #[cfg(target_os = "ios")]
-            Wake::Folder(dir) => {
-                running.session.editor.set_folder(dir);
-                running.after_input();
-            }
-            #[cfg(target_os = "ios")]
-            Wake::Arrived => {
-                running.session.editor.refresh_sidebar();
-                running.after_input();
-            }
-            Wake::Request(id, request, reply) => running.request(id, &request, reply, event_loop),
-            Wake::Gone(id) => {
-                running.waiters.retain(|waiter| waiter.id != id);
-                running.session.kernels.forget(id);
-                running.agent_changed();
-            }
-        }
-    }
-
-    #[cfg_attr(not(target_os = "ios"), allow(unused_variables))]
-    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
-        #[cfg(target_os = "ios")]
-        if cause == StartCause::Init {
-            // The application object exists from here on.
-            let to_loop = self.proxy.clone();
-            crate::ios::install(move |event| {
-                let _ = to_loop.send_event(match event {
-                    crate::ios::AppEvent::Open(files) => Wake::Opened(files),
-                    crate::ios::AppEvent::Keyboard => Wake::Keyboard,
-                    crate::ios::AppEvent::Key(key) => Wake::HardKey(key),
-                    crate::ios::AppEvent::Command(name) => Wake::Command(name),
-                    crate::ios::AppEvent::DismissKeyboard => Wake::DismissKeyboard,
-                    crate::ios::AppEvent::Folder(dir) => Wake::Folder(dir),
-                    crate::ios::AppEvent::Arrived => Wake::Arrived,
-                });
-            });
-        }
-        let (StartCause::ResumeTimeReached { .. }, Some(running)) = (cause, &mut self.running) else {
-            return;
-        };
-        // Whichever of the things waited for have come due.
-        let now = Instant::now();
-        let due = |at: Option<Instant>| at.is_some_and(|at| at <= now);
-        if due(running.recovery_due) {
-            running.recovery_due = None;
-            running.session.editor.autosave_margin();
-            running.session.editor.write_recovery();
-        }
-        if due(running.hold_due) {
-            running.held(event_loop);
-        }
-        #[cfg(target_os = "ios")]
-        if let Some((key, _)) = running.held_key.filter(|(_, at)| *at <= now) {
-            running.held_key = Some((key, now + REPEAT.1));
-            running.key(key, event_loop);
-        }
-    }
-
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let due = self.running.as_ref().and_then(|running| {
-            #[cfg(target_os = "ios")]
-            let repeat = running.held_key.map(|(_, at)| at);
-            #[cfg(not(target_os = "ios"))]
-            let repeat = None;
-            [running.recovery_due, running.hold_due, repeat]
-                .into_iter()
-                .flatten()
-                .min()
-        });
-        event_loop.set_control_flow(due.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
-    }
-}
-
-/// The size to draw at: the window's content area, which on iOS is the
-/// whole window (its inner area there is the part clear of the screen's edges).
-fn surface_size(window: &Window) -> winit::dpi::PhysicalSize<u32> {
-    if cfg!(target_os = "ios") {
-        window.outer_size()
-    } else {
-        window.inner_size()
-    }
-}
-
-fn headless_session(args: &Args) -> Session {
+pub fn headless_session(args: &Args) -> Session {
     let (editor, font_dirs) = build_editor(args);
     let mut images = Images::new(no_wake(), None);
     images.blocking = true;
@@ -1862,122 +1534,8 @@ fn headless_session(args: &Args) -> Session {
     }
 }
 
-/// Renders one frame to a PNG without opening a window.
-pub fn screenshot(args: &Args) -> Result<(), String> {
-    let out = args.screenshot.as_ref().ok_or("no output path")?;
-    let mut session = headless_session(args);
-
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-        .map_err(|err| format!("no graphics adapter: {err}"))?;
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-        .map_err(|err| err.to_string())?;
-    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let mut gpu = Gpu::new(device, queue, format);
-
-    session.settle();
-    for key in parse_keys(&args.keys) {
-        session.key(key);
-    }
-    session
-        .kernels
-        .settle(&mut session.editor, std::time::Duration::from_secs(120));
-    // The first frame requests images; the second has them.
-    session.view.frame(&mut session.editor);
-    for image in session.view.uploads() {
-        gpu.upload_image(image.id, image.width, image.height, &image.rgba);
-    }
-    session.view.follow_cursor(&mut session.editor);
-
-    capture(&mut gpu, &mut session, out)
-}
-
-/// Renders the session's current frame into a PNG.
-fn capture(gpu: &mut Gpu, session: &mut Session, out: &Path) -> Result<(), String> {
-    let frame = session.view.frame(&mut session.editor);
-    let [left, top, right, bottom] = session.view.bleed;
-    let (width, height) = (
-        (session.view.width + left + right) as u32,
-        (session.view.height + top + bottom) as u32,
-    );
-    let format = gpu.format;
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-        label: None,
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let target = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    gpu.render(
-        &target,
-        (width, height),
-        (left, top),
-        &frame,
-        &session.view.layouts,
-        &mut session.view.fonts,
-    );
-
-    let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: (stride * height) as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = gpu
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: &texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(stride),
-                rows_per_image: Some(height),
-            },
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
-    gpu.queue.submit(Some(encoder.finish()));
-    buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-    gpu.device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|err| err.to_string())?;
-    let mapped = buffer.slice(..).get_mapped_range().map_err(|err| err.to_string())?;
-    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
-    for row in mapped.chunks(stride as usize) {
-        pixels.extend_from_slice(&row[..(width * 4) as usize]);
-    }
-    if matches!(
-        format,
-        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
-    ) {
-        pixels
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .for_each(|pixel| pixel.swap(0, 2));
-    }
-    image::save_buffer(out, &pixels, width, height, image::ColorType::Rgba8).map_err(|err| err.to_string())
-}
+/// Runs some work a number of times, and prints how long it takes under a label.
+pub type Timer<'a> = dyn Fn(&str, u32, &mut dyn FnMut()) + 'a;
 
 /// Prints how long the hot paths take on the given file.
 pub fn bench(args: &Args) {
@@ -2056,53 +1614,8 @@ pub fn bench(args: &Args) {
     let _ = std::fs::remove_dir_all(recovery);
 
     // Drawing: what the renderer spends on the CPU per frame.
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
-        return;
-    };
-    let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {
-        return;
-    };
-    let mut gpu = Gpu::new(device, queue, wgpu::TextureFormat::Bgra8UnormSrgb);
-    let (width, height) = (session.view.width as u32, session.view.height as u32);
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-        label: None,
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: gpu.format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-    });
-    let target = texture.create_view(&wgpu::TextureViewDescriptor::default());
     for key in parse_keys("<Esc>gg") {
         session.key(key);
     }
-    let frame = session.view.frame(&mut session.editor);
-    time("draw (first, rasterizes glyphs)", 1, &mut || {
-        gpu.render(
-            &target,
-            (width, height),
-            (0.0, 0.0),
-            &frame,
-            &session.view.layouts,
-            &mut session.view.fonts,
-        );
-    });
-    time("draw (warm)", 200, &mut || {
-        gpu.render(
-            &target,
-            (width, height),
-            (0.0, 0.0),
-            &frame,
-            &session.view.layouts,
-            &mut session.view.fonts,
-        );
-    });
-    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    crate::shell::bench(&mut session, &time);
 }

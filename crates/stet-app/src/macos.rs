@@ -6,68 +6,79 @@ use muda::accelerator::{Accelerator, Code, Modifiers};
 use muda::{AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use objc2::runtime::{AnyClass, AnyObject, Sel};
 use objc2::sel;
-use objc2_foundation::{NSArray, NSURL};
+use objc2_foundation::{NSString, NSURL};
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use stet_core::input::parse_keys;
 use stet_core::{Editor, Key, KeyEvent};
 
-/// What the application delegate reports to the event loop.
-pub enum AppEvent {
-    /// Finder, the Dock or `open` asked for these files.
-    Open(Vec<PathBuf>),
-    /// The system asked the app to quit (Dock menu, log out).
-    Quit,
+static SINK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+/// The editor has let everything go: the next request to quit is its own.
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
+/// The file a `file:` URL from Finder or the Dock names.
+pub fn file_of(url: &str) -> Option<PathBuf> {
+    let url = NSURL::URLWithString(&NSString::from_str(url)).filter(|url| url.isFileURL())?;
+    url.path().map(|path| PathBuf::from(path.to_string()))
 }
 
-static SINK: OnceLock<Box<dyn Fn(AppEvent) + Send + Sync>> = OnceLock::new();
-
-// The windowing library owns the application delegate and gives it only the
-// two methods it needs itself. These are the two stet needs, added to that
-// same class when the app starts.
-
-extern "C" fn open_urls(_this: &AnyObject, _cmd: Sel, _application: &AnyObject, urls: &NSArray<NSURL>) {
-    let files: Vec<PathBuf> = urls
-        .iter()
-        .filter_map(|url| url.path())
-        .map(|path| PathBuf::from(path.to_string()))
-        .collect();
-    if let (Some(sink), false) = (SINK.get(), files.is_empty()) {
-        sink(AppEvent::Open(files));
-    }
-}
+// gpui owns the application delegate, and passes on the files it is asked to
+// open. Asking before quitting it leaves out, so that is added to its class
+// when the app starts.
 
 /// `NSTerminateCancel`: quitting goes through the editor so unsaved
 /// documents are asked about; the editor then ends the event loop itself.
 extern "C" fn should_terminate(_this: &AnyObject, _cmd: Sel, _sender: &AnyObject) -> usize {
     match SINK.get() {
-        Some(sink) => {
-            sink(AppEvent::Quit);
+        Some(sink) if !QUITTING.load(Ordering::Relaxed) => {
+            sink();
             0
         }
-        None => 1,
+        _ => 1,
     }
 }
 
-/// Teaches the application delegate to open files and to ask before
-/// quitting. Call after the event loop exists.
-pub fn install(sink: impl Fn(AppEvent) + Send + Sync + 'static) {
-    let Some(class) = AnyClass::get(c"WinitApplicationDelegate") else {
+/// Lets the app end: call once nothing is left to ask about.
+pub fn allow_quit() {
+    QUITTING.store(true, Ordering::Relaxed);
+}
+
+/// Teaches the application delegate to ask before quitting, which calls
+/// `asked` (Dock menu, log out). Call after gpui's application exists.
+pub fn install(asked: impl Fn() + Send + Sync + 'static) {
+    let Some(class) = AnyClass::get(c"GPUIApplicationDelegate") else {
         return;
     };
-    if SINK.set(Box::new(sink)).is_err() {
+    if SINK.set(Box::new(asked)).is_err() {
         return;
     }
     let class = class as *const AnyClass as *mut AnyClass;
-    // SAFETY: each function matches the signature its type encoding states
-    // (`v@:@@` and `Q@:@`), and the class exists for the life of the process.
+    // SAFETY: the function matches the signature its type encoding states
+    // (`Q@:@`), and the class exists for the life of the process.
     unsafe {
-        let open: objc2::runtime::Imp =
-            std::mem::transmute(open_urls as extern "C" fn(&AnyObject, Sel, &AnyObject, &NSArray<NSURL>));
-        objc2::ffi::class_addMethod(class, sel!(application:openURLs:), open, c"v@:@@".as_ptr());
         let quit: objc2::runtime::Imp =
             std::mem::transmute(should_terminate as extern "C" fn(&AnyObject, Sel, &AnyObject) -> usize);
         objc2::ffi::class_addMethod(class, sel!(applicationShouldTerminate:), quit, c"Q@:@".as_ptr());
+    }
+}
+
+/// Brings the window back out of the Dock. Call on the main thread.
+pub fn unminimize() {
+    use objc2::{class, msg_send};
+    // SAFETY: the shared application and its list of windows are the
+    // process's own, and each message takes and returns what is stated.
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let windows: *mut AnyObject = msg_send![app, windows];
+        let count: usize = msg_send![windows, count];
+        for index in 0..count {
+            let window: *mut AnyObject = msg_send![windows, objectAtIndex: index];
+            let minimized: bool = msg_send![window, isMiniaturized];
+            if minimized {
+                let _: () = msg_send![window, deminiaturize: std::ptr::null::<AnyObject>()];
+            }
+        }
     }
 }
 
@@ -228,9 +239,8 @@ fn item(editor: &Editor, label: &str, action: &str) -> MenuItem {
 }
 
 /// Builds the menu bar and installs it. `chosen` receives the action of
-/// each item picked: key notation, or a `:command`. Keep the returned menu
-/// alive for as long as the app runs.
-pub fn menu_bar(editor: &Editor, chosen: impl Fn(String) + Send + Sync + 'static) -> Option<Menu> {
+/// each item picked: key notation, or a `:command`.
+pub fn menu_bar(editor: &Editor, chosen: impl Fn(String) + Send + Sync + 'static) -> Option<()> {
     let menu = Menu::new();
     let about = AboutMetadata {
         name: Some("Stet".into()),
@@ -278,5 +288,7 @@ pub fn menu_bar(editor: &Editor, chosen: impl Fn(String) + Send + Sync + 'static
     window.set_as_windows_menu_for_nsapp();
     help.set_as_help_menu_for_nsapp();
     muda::MenuEvent::set_event_handler(Some(move |event: muda::MenuEvent| chosen(event.id.0)));
-    Some(menu)
+    // Kept for as long as the app runs.
+    std::mem::forget(menu);
+    Some(())
 }

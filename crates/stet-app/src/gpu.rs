@@ -1,4 +1,4 @@
-//! The renderer: rounded rectangles, images and glyphon text in one pass.
+//! The renderer on a phone, where gpui does not go: rounded rectangles, images and glyphon text in one pass.
 //! It draws a `Frame` into any texture view, so the window and the headless
 //! screenshot path share every pixel.
 
@@ -360,7 +360,12 @@ impl Gpu {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(frame.clear),
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: frame.clear[0] as f64,
+                            g: frame.clear[1] as f64,
+                            b: frame.clear[2] as f64,
+                            a: 1.0,
+                        }),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -404,19 +409,6 @@ impl Gpu {
         self.queue.submit(Some(encoder.finish()));
         self.atlas.trim();
     }
-}
-
-/// sRGB bytes to the linear floats an sRGB render target expects.
-pub fn linear(rgb: stet_core::theme::Rgb, alpha: f32) -> [f32; 4] {
-    let channel = |c: u8| {
-        let c = c as f32 / 255.0;
-        if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    [channel(rgb.0), channel(rgb.1), channel(rgb.2), alpha]
 }
 
 fn texture_bind(

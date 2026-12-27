@@ -1,8 +1,8 @@
 //! Folded code cells: a folded cell shows its opening fence with a pill
 //! saying how much is hidden, and its outputs; the code takes no room.
 
+use super::linear;
 use super::{Layer, Metrics, Quad, Target, TextItem, View};
-use crate::gpu::linear;
 use crate::text::{Face, color};
 use stet_core::Editor;
 
