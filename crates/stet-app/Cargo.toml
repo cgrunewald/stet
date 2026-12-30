@@ -35,7 +35,7 @@ stet-youtube = { path = "../stet-youtube", optional = true }
 # iOS has its own in `src/ios.rs`.
 [target.'cfg(not(target_os = "ios"))'.dependencies]
 arboard = { version = "3", default-features = false, features = ["image-data"] }
-rfd = { version = "0.17", default-features = false, features = ["xdg-portal", "pollster"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "pollster"] }
 open = "5"
 # The window and its renderer.
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
@@ -44,12 +44,12 @@ futures = "0.3"
 [target.'cfg(target_os = "linux")'.dependencies]
 # libc 0.2.190 dropped ENOATTR on Linux, which the xattr 0.2 under gpui 0.2.2
 # still uses. Not used here; this only holds the version back.
-libc = ">=0.2, <0.2.190"
+libc = ">=0.2, <0.2.193"
 
 # gpui does not run on iOS, so the window and renderer there are stet's own.
 [target.'cfg(target_os = "ios")'.dependencies]
 winit = "0.30"
-wgpu = "30"
+wgpu = "31"
 glyphon = "0.12"
 pollster = "1"
 bytemuck = { version = "1", features = ["derive"] }
